@@ -1,0 +1,143 @@
+// Player withdrawals: the money moves CASH -> PENDING_WITHDRAWAL on request, then out to the payment
+// provider when finance marks it paid, or back to CASH when the player cancels or finance rejects it.
+// Each change and its ledger entry commit in one transaction. Account state, KYC and RG checks are the caller's.
+import { randomUUID } from 'node:crypto';
+import { AppError, type Client, type Currency, type Minor, type PlayerId, type PostingRequest } from '@bp/common';
+import type { Wallet } from './ledger.js';
+
+export type WithdrawalStatus = 'REQUESTED' | 'PAID' | 'CANCELLED' | 'REJECTED';
+
+export interface Withdrawal {
+  id: string;
+  playerId: PlayerId;
+  requestId: string;
+  currency: Currency;
+  amount: Minor;
+  status: WithdrawalStatus;
+  createdAt: Date;
+  closedAt: Date | null;
+  closedBy: string | null;
+  closeReason: string | null;
+  payoutRef: string | null;
+}
+
+interface Row {
+  id: string; player_id: string; request_id: string; currency: Currency; amount: bigint; status: WithdrawalStatus;
+  created_at: Date; closed_at: Date | null; closed_by: string | null; close_reason: string | null; payout_ref: string | null;
+}
+
+const toWithdrawal = (r: Row): Withdrawal => ({
+  id: r.id, playerId: r.player_id, requestId: r.request_id, currency: r.currency, amount: BigInt(r.amount), status: r.status,
+  createdAt: r.created_at, closedAt: r.closed_at, closedBy: r.closed_by, closeReason: r.close_reason, payoutRef: r.payout_ref,
+});
+
+const player = (playerId: PlayerId, kind: 'CASH' | 'PENDING_WITHDRAWAL', currency: Currency) =>
+  ({ owner: 'PLAYER', playerId, kind, currency }) as const;
+
+export class Withdrawals {
+  constructor(
+    private readonly wallet: Wallet,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  /** Holds the amount for payout. Idempotent on (playerId, requestId); a replay returns the first withdrawal. */
+  request(playerId: PlayerId, currency: Currency, amount: Minor, requestId: string): Promise<{ withdrawal: Withdrawal; replayed: boolean }> {
+    if (amount <= 0n) throw new AppError('invalid_amount', 400, 'Amount must be positive');
+    const at = this.now();
+    return this.wallet.inTx(async (c, post) => {
+      const ins = await c.query<Row>(
+        `INSERT INTO withdrawals (id, player_id, request_id, currency, amount, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'REQUESTED', $6) ON CONFLICT (player_id, request_id) DO NOTHING RETURNING *`,
+        [randomUUID(), playerId, requestId, currency, amount, at],
+      );
+      const row = ins.rows[0];
+      if (!row) {
+        const prior = toWithdrawal((await c.query<Row>('SELECT * FROM withdrawals WHERE player_id = $1 AND request_id = $2', [playerId, requestId])).rows[0]!);
+        if (prior.amount !== amount || prior.currency !== currency) {
+          throw new AppError('idempotency_conflict', 409, 'This request id was used for a different withdrawal');
+        }
+        return { withdrawal: prior, replayed: true };
+      }
+      await post({
+        idempotencyKey: `withdrawal:${row.id}:request`,
+        reason: 'WITHDRAWAL_REQUEST',
+        reference: `withdrawal:${row.id}`,
+        lines: [
+          { account: player(playerId, 'CASH', currency), amount: -amount },
+          { account: player(playerId, 'PENDING_WITHDRAWAL', currency), amount },
+        ],
+      });
+      return { withdrawal: toWithdrawal(row), replayed: false };
+    });
+  }
+
+  async list(playerId: PlayerId, limit = 20): Promise<Withdrawal[]> {
+    const { rows } = await this.wallet.inTx((c) =>
+      c.query<Row>('SELECT * FROM withdrawals WHERE player_id = $1 ORDER BY created_at DESC LIMIT $2', [playerId, limit]),
+    );
+    return rows.map(toWithdrawal);
+  }
+
+  /** Oldest first: the finance payout queue. */
+  async open(limit = 100): Promise<Withdrawal[]> {
+    const { rows } = await this.wallet.inTx((c) =>
+      c.query<Row>("SELECT * FROM withdrawals WHERE status = 'REQUESTED' ORDER BY created_at LIMIT $1", [limit]),
+    );
+    return rows.map(toWithdrawal);
+  }
+
+  async get(id: string): Promise<Withdrawal | null> {
+    const { rows } = await this.wallet.inTx((c) => c.query<Row>('SELECT * FROM withdrawals WHERE id = $1', [id]));
+    return rows[0] ? toWithdrawal(rows[0]) : null;
+  }
+
+  /** The player takes it back. Only their own, and only while REQUESTED. */
+  cancel(playerId: PlayerId, id: string): Promise<Withdrawal> {
+    return this.close(id, 'CANCELLED', `player:${playerId}`, 'Cancelled by the player', null, playerId);
+  }
+
+  /** Finance confirms the provider paid it out; payoutRef is the provider's reference. */
+  markPaid(id: string, staffId: string, payoutRef: string): Promise<Withdrawal> {
+    return this.close(id, 'PAID', `staff:${staffId}`, null, payoutRef);
+  }
+
+  /** Finance refuses it (for example a failed payout); the money goes back to CASH. */
+  reject(id: string, staffId: string, reason: string): Promise<Withdrawal> {
+    if (!reason.trim()) throw new AppError('reason_required', 400, 'A reason is required');
+    return this.close(id, 'REJECTED', `staff:${staffId}`, reason, null);
+  }
+
+  private close(
+    id: string, status: Exclude<WithdrawalStatus, 'REQUESTED'>, by: string, reason: string | null, payoutRef: string | null, ownerId?: PlayerId,
+  ): Promise<Withdrawal> {
+    const at = this.now();
+    return this.wallet.inTx(async (c: Client, post: (r: PostingRequest) => Promise<unknown>) => {
+      const cur = (await c.query<Row>('SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE', [id])).rows[0];
+      if (!cur || (ownerId !== undefined && cur.player_id !== ownerId)) throw new AppError('not_found', 404, 'Withdrawal not found');
+      if (cur.status === status) return toWithdrawal(cur); // idempotent repeat
+      if (cur.status !== 'REQUESTED') {
+        throw new AppError('withdrawal_closed', 409, `Withdrawal is already ${cur.status.toLowerCase()}`);
+      }
+      const amount = BigInt(cur.amount);
+      const pending = player(cur.player_id, 'PENDING_WITHDRAWAL', cur.currency);
+      const other = status === 'PAID'
+        ? ({ owner: 'OPERATOR', kind: 'PSP_CLEARING', currency: cur.currency } as const)
+        : player(cur.player_id, 'CASH', cur.currency);
+      await post({
+        idempotencyKey: `withdrawal:${id}:${status.toLowerCase()}`,
+        reason: status === 'PAID' ? 'WITHDRAWAL_PAID' : 'WITHDRAWAL_CANCELLED',
+        reference: `withdrawal:${id}`,
+        actor: by,
+        lines: [
+          { account: pending, amount: -amount },
+          { account: other, amount },
+        ],
+      });
+      const upd = await c.query<Row>(
+        'UPDATE withdrawals SET status = $2, closed_at = $3, closed_by = $4, close_reason = $5, payout_ref = $6 WHERE id = $1 RETURNING *',
+        [id, status, at, by, reason, payoutRef],
+      );
+      return toWithdrawal(upd.rows[0]!);
+    });
+  }
+}

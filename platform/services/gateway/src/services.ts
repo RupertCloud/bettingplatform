@@ -8,7 +8,7 @@ import { CatalogueService } from '@bp/catalogue';
 import { Identity, RG_ACTOR, type IdentityOptions } from '@bp/identity';
 import { ResponsibleGambling, type Clock } from '@bp/rg';
 import { Settlement } from '@bp/settlement';
-import { Wallet } from '@bp/wallet';
+import { Wallet, Withdrawals } from '@bp/wallet';
 import { DemoIdentity, FEED_SOURCE } from './demo.js';
 
 export const SERVICES = ['identity', 'wallet', 'catalogue', 'rg', 'betting', 'settlement'] as const;
@@ -32,6 +32,7 @@ export interface Services {
   pools: Record<ServiceName, Pool>;
   identity: Identity;
   wallet: Wallet;
+  withdrawals: Withdrawals;
   catalogue: CatalogueService;
   rg: ResponsibleGambling;
   betting: BettingService;
@@ -70,6 +71,7 @@ export const buildServices = async (opts: ServiceOptions): Promise<Services> => 
   };
   const identity = opts.demo ? new DemoIdentity(identityOpts) : new Identity(identityOpts);
   const wallet = new Wallet(pools.wallet, { now });
+  const withdrawals = new Withdrawals(wallet, now);
   const catalogue = new CatalogueService(pools.catalogue, { primarySource: FEED_SOURCE, now });
   const rg = new ResponsibleGambling({
     pool: pools.rg,
@@ -96,5 +98,5 @@ export const buildServices = async (opts: ServiceOptions): Promise<Services> => 
   const settlement = new Settlement({
     pool: pools.settlement, bets: betting, ledger: wallet, rg, now, resultSources: opts.resultSources ?? 2,
   });
-  return { schemas, pools, identity, wallet, catalogue, rg, betting, settlement, end };
+  return { schemas, pools, identity, wallet, withdrawals, catalogue, rg, betting, settlement, end };
 };

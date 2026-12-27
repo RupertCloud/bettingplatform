@@ -9,6 +9,7 @@ import { b365Adapter, buildServer as catalogueServer } from '@bp/catalogue';
 import { buildServer as identityServer } from '@bp/identity';
 import { buildServer as rgServer } from '@bp/rg';
 import { buildServer as settlementServer } from '@bp/settlement';
+import { financeCashierRoutes } from './cashier.js';
 import { FEED_SOURCE } from './demo.js';
 import { startJobs, type Job } from './jobs.js';
 import { buildServices, type ServiceOptions, type Services } from './services.js';
@@ -17,7 +18,7 @@ export interface StaffToken {
   /** SHA-256 of the bearer token, hex. The token itself is never stored. */
   tokenSha256: string;
   staffId: string;
-  /** trader, compliance, finance, feed. */
+  /** trader, compliance, finance, feed (odds and heartbeats), feed-primary, feed-secondary (results). */
   roles: string[];
 }
 
@@ -41,7 +42,8 @@ interface Caller {
   roles: string[];
 }
 
-const STAFF_ROLES = new Set(['trader', 'compliance', 'finance', 'feed']);
+const STAFF_ROLES = new Set(['trader', 'compliance', 'finance', 'feed', 'feed-primary', 'feed-secondary']);
+const FEED_ROLES = ['feed', 'feed-primary', 'feed-secondary'];
 const HEX64 = /^[0-9a-f]{64}$/;
 
 /** Parses STAFF_TOKENS: a JSON array of { tokenSha256, staffId, roles }. */
@@ -59,6 +61,9 @@ export const parseStaffTokens = (raw: string | undefined): StaffToken[] => {
     )
     .safeParse(JSON.parse(raw));
   if (!parsed.success) throw new Error('STAFF_TOKENS must be a JSON array of { tokenSha256, staffId, roles }');
+  // One token that could submit both result sources would let one leak confirm a result on its own.
+  const both = parsed.data.find((t) => t.roles.includes('feed-primary') && t.roles.includes('feed-secondary'));
+  if (both) throw new Error(`STAFF_TOKENS: ${both.staffId} holds both feed-primary and feed-secondary; give each source its own token`);
   return parsed.data;
 };
 
@@ -154,7 +159,7 @@ export const buildOps = async (opts: OpsOptions): Promise<Ops> => {
 
   const feedCaller = async (req: FastifyRequest): Promise<Caller> => {
     const who = await authenticate(req);
-    if (!who.roles.includes('feed')) throw new AppError('forbidden', 403, 'Feed role required');
+    if (!who.roles.some((r) => FEED_ROLES.includes(r))) throw new AppError('forbidden', 403, 'Feed role required');
     return who;
   };
 
@@ -175,9 +180,13 @@ export const buildOps = async (opts: OpsOptions): Promise<Ops> => {
 
   // Result intake: confirmed results settle their bets at once and settle their markets.
   app.post('/v1/feed/results', async (req) => {
-    await feedCaller(req);
+    const who = await feedCaller(req);
     const body = resultsBody.safeParse(req.body);
     if (!body.success) throw new AppError('validation_failed', 400, 'Request failed validation');
+    // Each result source has its own role, so the caller cannot pick the source it speaks for.
+    if (body.data.results.some((r) => !who.roles.includes(`feed-${r.source}`))) {
+      throw new AppError('forbidden', 403, 'This token may not submit results for that source');
+    }
     const intake = [];
     const confirmed: string[] = [];
     for (const r of body.data.results) {
@@ -196,6 +205,42 @@ export const buildOps = async (opts: OpsOptions): Promise<Ops> => {
     const markets = await services.catalogue.settleMarkets(settledSelections);
     return { intake, settlement, settledMarkets: markets };
   });
+
+  // Voiding a market refunds its bets: the void goes through settlement (a second trader approves it above
+  // the threshold) and the market is suspended until then, so it never shows VOIDED with bets still open.
+  app.post('/v1/trading/markets/:id/void', async (req, reply) => {
+    const who = await authenticate(req);
+    if (!who.roles.includes('trader')) throw new AppError('forbidden', 403, 'Trader role required');
+    const params = z.object({ id: z.string().uuid() }).strict().safeParse(req.params);
+    const body = z.object({ reason: z.string().trim().min(3).max(500) }).strict().safeParse(req.body);
+    if (!params.success || !body.success) throw new AppError('validation_failed', 400, 'Request failed validation');
+    const key = req.headers['idempotency-key'];
+    if (typeof key !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(key)) {
+      throw new AppError('idempotency_key_required', 400, 'Idempotency-Key header is required');
+    }
+    const marketId = params.data.id;
+    const market = (await services.pools.catalogue.query<{ state: string }>('SELECT state FROM markets WHERE id = $1', [marketId])).rows[0];
+    if (!market) throw new AppError('not_found', 404, 'No such market');
+    if (market.state === 'VOIDED') return reply.status(204).send();
+    if (market.state === 'SETTLED') throw new AppError('invalid_transition', 409, 'A settled market is corrected with a manual settle, not a void');
+    const ctx = { actor: who.staffId, reason: body.data.reason, ip: req.ip };
+    if (market.state === 'OPEN') await services.catalogue.suspendMarket(marketId, ctx);
+    const selections = (await services.pools.catalogue.query<{ id: string }>('SELECT id FROM selections WHERE market_id = $1', [marketId])).rows;
+    const action = await services.settlement.requestManual(
+      { action: 'VOID', reason: body.data.reason, results: selections.map((s) => ({ selectionId: s.id })) },
+      { staffId: who.staffId, ip: req.ip },
+      key,
+    );
+    if (action.status === 'EXECUTED') await services.catalogue.voidMarket(marketId, ctx);
+    return reply.status(action.status === 'EXECUTED' ? 200 : 202).send({
+      marketId,
+      manualActionId: action.actionId,
+      status: action.status,
+      marketState: action.status === 'EXECUTED' ? 'VOIDED' : 'SUSPENDED',
+    });
+  });
+
+  financeCashierRoutes(app, { rg: services.rg, withdrawals: services.withdrawals, now: () => new Date() }, authenticate);
 
   // Staff routes: forwarded to each service's own app, which validates the body and checks the role.
   app.route({

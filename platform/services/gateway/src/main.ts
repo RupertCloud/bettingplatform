@@ -1,5 +1,6 @@
 // Process entry point: reads configuration from the environment, migrates, listens, and shuts down on SIGTERM.
 import { buildGateway } from './gateway.js';
+import { emailNotifier } from './notify.js';
 
 const env = process.env;
 
@@ -29,6 +30,17 @@ const main = async (): Promise<void> => {
     throw new Error('DEMO_MODE=true is refused when NODE_ENV=production; run the demo with NODE_ENV=staging');
   }
   if (production && !key) throw new Error('MFA_KEY is required when NODE_ENV=production');
+  // Without email a new player can never verify their address or reset a password, so production needs it.
+  const email = env.EMAIL_API_KEY && env.EMAIL_FROM && env.SITE_URL
+    ? emailNotifier({
+        apiKey: env.EMAIL_API_KEY, from: env.EMAIL_FROM, siteUrl: env.SITE_URL,
+        // Only the message: never the address, token or key.
+        onError: (err) => console.error('email send failed:', err instanceof Error ? err.message : 'unknown error'),
+      })
+    : undefined;
+  if (production && !email && env.DEMO_MODE !== 'true') {
+    throw new Error('EMAIL_API_KEY, EMAIL_FROM and SITE_URL are required when NODE_ENV=production');
+  }
   const { app } = await buildGateway({
     databaseUrl,
     demo: env.DEMO_MODE === 'true',
@@ -38,9 +50,11 @@ const main = async (): Promise<void> => {
       .filter((o) => o !== ''),
     trustProxy: trustProxy(env.TRUST_PROXY),
     ...(key ? { mfaKey: key } : {}),
+    ...(email ? { notify: email } : {}),
     logger: true,
   });
   if (!key) app.log.warn('MFA_KEY not set: using a random key, so MFA enrolments do not survive a restart');
+  if (!email) app.log.warn('EMAIL_API_KEY, EMAIL_FROM or SITE_URL not set: no verification or reset emails are sent');
 
   let closing = false;
   const shutdown = (signal: string) => {

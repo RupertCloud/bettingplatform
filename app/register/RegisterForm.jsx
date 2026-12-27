@@ -52,7 +52,8 @@ export default function RegisterForm() {
     return (
       <div className="card">
         <p className="strong">Thank you.</p>
-        <p>We have received your registration. Check your email for any next steps, then sign in.</p>
+        <p>We have received your registration. If this is a new account, we have emailed you a link to confirm your address. It works for 15 minutes.</p>
+        <p>Then sign in. Your Account page shows each step to your first bet.</p>
         <Link href="/login" className="btn btn-primary btn-block">
           Sign in
         </Link>

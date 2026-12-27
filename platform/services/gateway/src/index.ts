@@ -3,3 +3,5 @@ export { DemoIdentity, demoDeposit, demoFeedPayload, ingestDemoFixtures } from '
 export { buildServices, type ServiceOptions, type Services } from './services.js';
 export { buildOps, opsJobs, parseStaffTokens, settleRecentMarkets, type Ops, type OpsOptions, type StaffToken } from './ops.js';
 export { runOnce, startJobs, type Job } from './jobs.js';
+export { emailNotifier, renderEmail, RESEND_URL, type EmailConfig } from './notify.js';
+export { MAX_WITHDRAWAL, MIN_WITHDRAWAL } from './cashier.js';

@@ -10,6 +10,9 @@ const TOKENS = {
   compliance: token('compliance'),
   trader: token('trader'),
   feed: token('feed'),
+  feedSecondary: token('feed2'),
+  finance: token('finance'),
+  trader2: token('trader2'),
 };
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
 
@@ -32,7 +35,10 @@ beforeAll(async () => {
     staffTokens: [
       { tokenSha256: sha(TOKENS.compliance), staffId: 'comp-1', roles: ['compliance'] },
       { tokenSha256: sha(TOKENS.trader), staffId: 'trader-1', roles: ['trader'] },
-      { tokenSha256: sha(TOKENS.feed), staffId: 'feed-1', roles: ['feed'] },
+      { tokenSha256: sha(TOKENS.feed), staffId: 'feed-1', roles: ['feed', 'feed-primary'] },
+      { tokenSha256: sha(TOKENS.feedSecondary), staffId: 'feed-2', roles: ['feed-secondary'] },
+      { tokenSha256: sha(TOKENS.finance), staffId: 'fin-1', roles: ['finance'] },
+      { tokenSha256: sha(TOKENS.trader2), staffId: 'trader-2', roles: ['trader'] },
     ],
   });
   db = createPool(TEST_DATABASE_URL, gw.schemas.identity);

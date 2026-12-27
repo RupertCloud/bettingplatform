@@ -6,10 +6,11 @@ import { z } from 'zod';
 import { AppError, toProblem } from '@bp/common';
 import { type BettingService, buildServer as bettingServer } from '@bp/betting';
 import { type CatalogueService, buildServer as catalogueServer } from '@bp/catalogue';
-import { type Identity, buildServer as identityServer, playerBearerAuth } from '@bp/identity';
+import { type Identity, type IdentityOptions, buildServer as identityServer, playerBearerAuth } from '@bp/identity';
 import { type ResponsibleGambling, buildServer as rgServer } from '@bp/rg';
 import type { Settlement } from '@bp/settlement';
 import { type Wallet, buildServer as walletServer } from '@bp/wallet';
+import { playerCashierRoutes } from './cashier.js';
 import { buildServices, SERVICES, type ServiceName } from './services.js';
 import {
   DEMO_REFRESH_MS,
@@ -30,6 +31,8 @@ export interface GatewayOptions {
   trustProxy: boolean | string;
   /** 32-byte key for MFA secrets at rest. Random when absent, so MFA enrolments do not survive a restart. */
   mfaKey?: Buffer;
+  /** Sends verification and password-reset emails. Without it no email leaves the platform. */
+  notify?: IdentityOptions['notify'];
   /** Prepended to each service's schema name; tests use it for throwaway schemas. */
   schemaPrefix?: string;
   logger?: boolean;
@@ -60,6 +63,8 @@ const PUBLIC_ROUTES: Record<Exclude<ServiceName, 'settlement'>, Route[]> = {
     ['POST', '/v1/auth/email/verify'],
     ['POST', '/v1/auth/password-reset/request'],
     ['POST', '/v1/auth/password-reset/confirm'],
+    ['GET', '/v1/me'],
+    ['POST', '/v1/me/email/resend'],
     ['GET', '/v1/me/sessions'],
     ['DELETE', '/v1/me/sessions'],
     ['DELETE', '/v1/me/sessions/:id'],
@@ -119,10 +124,11 @@ const depositBody = z
 /** Builds every service, runs their migrations, and returns the public app (not yet listening). */
 export const buildGateway = async (opts: GatewayOptions): Promise<Gateway> => {
   const now = opts.now ?? (() => new Date());
-  const { schemas, identity, wallet, catalogue, rg, betting, settlement, end: endPools } = await buildServices({
+  const { schemas, identity, wallet, withdrawals, catalogue, rg, betting, settlement, end: endPools } = await buildServices({
     databaseUrl: opts.databaseUrl,
     demo: opts.demo,
     ...(opts.mfaKey ? { mfaKey: opts.mfaKey } : {}),
+    ...(opts.notify ? { notify: opts.notify } : {}),
     ...(opts.schemaPrefix ? { schemaPrefix: opts.schemaPrefix } : {}),
     now,
   });
@@ -187,6 +193,8 @@ export const buildGateway = async (opts: GatewayOptions): Promise<Gateway> => {
       }
     }
   });
+
+  playerCashierRoutes(app, { identity, rg, withdrawals, now, demo: opts.demo }, authenticate);
 
   let refresh: NodeJS.Timeout | undefined;
   app.addHook('onClose', async () => {

@@ -312,7 +312,15 @@ export class Settlement {
         if (sameValue(feedValue, current)) return { status: 'CONFIRMED', resultId: manual.result_id };
         return this.openMismatch(client, value.selectionId, result.resultVersion, feedValue, current, 'FEED_VS_MANUAL', at);
       }
-      if (confirmed.rows[0]) return { status: 'CONFIRMED', resultId: confirmed.rows[0].result_id };
+      if (confirmed.rows[0]) {
+        // In single-source mode a secondary that arrives after confirmation and disagrees goes to a trader.
+        if (primaryRow && secondaryRow) {
+          const p = this.rowValue(value.selectionId, primaryRow);
+          const s = this.rowValue(value.selectionId, secondaryRow);
+          if (!sameValue(p, s)) return this.openMismatch(client, value.selectionId, result.resultVersion, p, s, 'FEEDS_DISAGREE', at);
+        }
+        return { status: 'CONFIRMED', resultId: confirmed.rows[0].result_id };
+      }
       if (!primaryRow || (!secondaryRow && this.resultSources === 2)) return { status: 'PENDING' };
       const primary = this.rowValue(value.selectionId, primaryRow);
       const secondary = secondaryRow ? this.rowValue(value.selectionId, secondaryRow) : primary;

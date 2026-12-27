@@ -44,6 +44,17 @@ describe('FR-STL-001 single result source', () => {
     await svc.recordResult(feed(t, 'LOST', 'feed:secondary'));
     expect((await svc.recordResult(feed(t, 'WON', 'feed:primary'))).status).toBe('MISMATCH');
   });
+
+  it('a secondary that arrives after the primary confirmed alone and disagrees opens a mismatch', async () => {
+    const { svc } = setup({ resultSources: 1 });
+    const s = sel();
+    expect((await svc.recordResult(feed(s, 'WON', 'feed:primary'))).status).toBe('CONFIRMED');
+    expect((await svc.recordResult(feed(s, 'LOST', 'feed:secondary'))).status).toBe('MISMATCH');
+    // An agreeing secondary stays confirmed.
+    const t = sel();
+    await svc.recordResult(feed(t, 'WON', 'feed:primary'));
+    expect((await svc.recordResult(feed(t, 'WON', 'feed:secondary'))).status).toBe('CONFIRMED');
+  });
 });
 
 describe('FR-STL-001 FR-STL-009 feed results after a manual result', () => {

@@ -41,6 +41,7 @@ routes return 404. `GET /healthz` is the health check and `GET /v1/config` tells
 | `ALLOWED_ORIGINS` | none | Comma-separated origins allowed by CORS; unset sends no CORS headers |
 | `TRUST_PROXY` | `false` | `true`, or comma-separated proxy addresses or CIDRs, so client IPs come from `X-Forwarded-For` |
 | `MFA_KEY` | random | 32 bytes, base64, encrypting MFA secrets at rest. Required when `NODE_ENV=production`; elsewhere a random key means MFA enrolments are lost on restart. The ops service must use the same key |
+| `EMAIL_API_KEY`, `EMAIL_FROM`, `SITE_URL` | none | Resend API key, sender address and the player site's URL. Verification, password-reset and registration-clash emails link to `SITE_URL/verify-email` and `SITE_URL/reset-password`. Required when `NODE_ENV=production` (outside demo mode): without them no new player can confirm an email or reset a password |
 
 Locally:
 
@@ -80,6 +81,12 @@ It must never be public. It serves:
 - **Feed intake**: `POST /v1/feed/events` takes raw BetsAPI payloads (each call is also a heartbeat),
   `POST /v1/feed/heartbeat`, and `POST /v1/feed/results`, which confirms results, settles their bets and
   settles their markets. A poller outside the platform calls these; it is not part of this repo yet.
+- **Market void** (`POST /v1/trading/markets/:id/void`, trader, `Idempotency-Key` required): suspends the
+  market and voids every selection through settlement, so open bets are refunded. Above the manual-action
+  threshold a second trader approves it; until then the market stays suspended.
+- **Finance payout queue**: `GET /v1/finance/withdrawals` (oldest first), `POST /v1/finance/withdrawals/:id/paid`
+  with the provider's `payoutRef`, and `POST /v1/finance/withdrawals/:id/reject` with a reason (money goes back
+  to the player's cash). Players request withdrawals on the gateway (`POST /v1/wallet/withdrawals`, FULL KYC).
 - **Timed jobs**, each under a Postgres advisory lock so it runs on one instance at a time: stale-feed
   suspension (1 s), pre-match close (10 s), PENDING bet recovery (30 s), settling OPEN bets whose results
   arrived first (60 s), settling markets (60 s) and expiring unapproved manual actions (5 min).
@@ -89,14 +96,14 @@ It must never be public. It serves:
 | `DATABASE_URL` | (required) | The same database as the gateway |
 | `STAFF_TOKENS` | (required) | JSON array of `{ "tokenSha256": "<hex>", "staffId": "...", "roles": ["trader" \| "compliance" \| "finance" \| "feed"] }`. Only token hashes are stored. Keep it in Secret Manager |
 | `MFA_KEY` | (required) | The gateway's key, so staff MFA resets work |
-| `RESULT_SOURCES` | `2` | `1` lets the primary result feed confirm alone (one feed contract); `2` waits for primary and secondary to agree |
+| `RESULT_SOURCES` | `2` | `2` waits for primary and secondary to agree. Keep `2` in production. `1` lets the primary result feed confirm alone and is only for a test environment with one feed contract |
 
 ```sh
 gcloud run deploy bp-ops --image "$IMAGE" --region "$REGION" \
   --command node --args services/gateway/dist/ops-main.js \
   --add-cloudsql-instances "$PROJECT:$REGION:$INSTANCE" \
   --ingress internal --no-allow-unauthenticated --min-instances 1 --no-cpu-throttling \
-  --set-env-vars RESULT_SOURCES=1 \
+  --set-env-vars RESULT_SOURCES=2 \
   --set-secrets DATABASE_URL=bp-database-url:latest,MFA_KEY=bp-mfa-key:latest,STAFF_TOKENS=bp-staff-tokens:latest
 ```
 
