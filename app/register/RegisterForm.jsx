@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { api, describeError } from '../../lib/api';
 import StatusNote from '../../components/StatusNote';
+import { MARKET } from '../../lib/market.mjs';
 
 /** Version of the terms the player accepts; must match what the platform has published. */
 const TERMS_VERSION = '1';
@@ -35,9 +36,9 @@ export default function RegisterForm() {
         dateOfBirth: s('dateOfBirth'),
         nationality: s('nationality').toUpperCase(),
         address: { line1: s('line1'), city: s('city') },
-        country: 'CM',
-        jurisdiction: 'CM',
-        currency: 'XAF',
+        country: MARKET.country,
+        jurisdiction: MARKET.jurisdiction,
+        currency: MARKET.currency,
         termsVersion: TERMS_VERSION,
         acceptedPrivacyNotice: f.get('privacy') === 'on',
         ageDeclaration: f.get('age') === 'on',
@@ -99,7 +100,7 @@ export default function RegisterForm() {
       </label>
       <div className="field">
         <span>Country, currency</span>
-        <p className="static">Cameroon, XAF</p>
+        <p className="static">{MARKET.name}, {MARKET.currency}</p>
       </div>
       <label className="check">
         <input type="checkbox" name="terms" required /> I accept the terms and conditions.

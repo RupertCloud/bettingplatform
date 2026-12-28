@@ -1,6 +1,7 @@
 // Process entry point: reads configuration from the environment, migrates, listens, and shuts down on SIGTERM.
 import { buildGateway } from './gateway.js';
 import { emailNotifier } from './notify.js';
+import { paymentAgentFromEnv } from './paymentagent.js';
 
 const env = process.env;
 
@@ -41,6 +42,7 @@ const main = async (): Promise<void> => {
   if (production && !email && env.DEMO_MODE !== 'true') {
     throw new Error('EMAIL_API_KEY, EMAIL_FROM and SITE_URL are required when NODE_ENV=production');
   }
+  const paymentAgent = paymentAgentFromEnv(env);
   const { app } = await buildGateway({
     databaseUrl,
     demo: env.DEMO_MODE === 'true',
@@ -51,6 +53,7 @@ const main = async (): Promise<void> => {
     trustProxy: trustProxy(env.TRUST_PROXY),
     ...(key ? { mfaKey: key } : {}),
     ...(email ? { notify: email } : {}),
+    ...(paymentAgent ? { paymentAgent } : {}),
     logger: true,
   });
   if (!key) app.log.warn('MFA_KEY not set: using a random key, so MFA enrolments do not survive a restart');

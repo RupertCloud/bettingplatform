@@ -45,3 +45,9 @@ test('an unverified demo account that is already active skips the email step', (
   const j = journey({ me: me({ emailVerified: false }), demo: true });
   assert.equal(status(j).email, 'done');
 });
+
+test('with Mobile Money on, a verified player is sent to add money', () => {
+  const j = journey({ me: me(), mobileMoney: true });
+  assert.equal(j.next.id, 'deposit');
+  assert.match(j.next.detail, /Mobile Money/);
+});

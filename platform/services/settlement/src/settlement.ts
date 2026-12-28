@@ -150,6 +150,7 @@ const DEFAULT_THRESHOLDS: Record<Currency, Minor> = {
   XAF: 10_000_000n,
   EUR: 1_500_000n,
   USD: 1_500_000n,
+  UGX: 60_000_000n, // about EUR 15,000, as for the others
 };
 
 /** Window in which a requester's unapproved manual actions add up against the threshold (FR-BO-011). */

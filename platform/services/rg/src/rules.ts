@@ -42,7 +42,7 @@ export interface RulesVersion {
 /** Stored and wire form: the threshold is an integer string of minor units. */
 export const rulesJsonSchema = z
   .object({
-    currency: z.enum(['XAF', 'EUR', 'USD']),
+    currency: z.enum(['XAF', 'EUR', 'USD', 'UGX']),
     minAge: z.number().int().min(18).max(25),
     realityCheckMinutes: z.number().int().min(15).max(120),
     limitIncreaseCoolingHours: z.number().int().min(24).max(24 * 30),

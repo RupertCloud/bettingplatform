@@ -1,5 +1,6 @@
 // Ops service entry point: internal only (Cloud Run --ingress internal, no --allow-unauthenticated).
 import { buildOps, parseStaffTokens } from './ops.js';
+import { paymentAgentFromEnv } from './paymentagent.js';
 
 const env = process.env;
 
@@ -15,7 +16,10 @@ const main = async (): Promise<void> => {
   if (!mfaKey || mfaKey.length !== 32) throw new Error('MFA_KEY (32 bytes, base64) is required: staff MFA resets use it');
   const resultSources = env.RESULT_SOURCES === '1' ? 1 : 2;
 
-  const { app } = await buildOps({ databaseUrl, staffTokens, mfaKey, resultSources, trustProxy: false, logger: true });
+  const paymentAgent = paymentAgentFromEnv(env);
+  const { app } = await buildOps({
+    databaseUrl, staffTokens, mfaKey, resultSources, trustProxy: false, logger: true, ...(paymentAgent ? { paymentAgent } : {}),
+  });
   let closing = false;
   const shutdown = (signal: string) => {
     if (closing) return;

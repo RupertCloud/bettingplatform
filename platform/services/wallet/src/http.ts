@@ -14,7 +14,7 @@ export interface ServerDeps {
   authenticate: (req: FastifyRequest) => Promise<Identity>;
 }
 
-const currency = z.enum(['XAF', 'EUR', 'USD']);
+const currency = z.enum(['XAF', 'EUR', 'USD', 'UGX']);
 const text = z.string().min(1).max(200);
 const decimal = z.string().regex(/^-?\d{1,18}(\.\d{1,4})?$/, 'Decimal string expected');
 

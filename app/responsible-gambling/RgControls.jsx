@@ -5,6 +5,7 @@ import { api, describeError, notifyAuthChange } from '../../lib/api';
 import { formatXaf, parseStake } from '../../lib/format.mjs';
 import StatusNote from '../../components/StatusNote';
 import { useSlip } from '../../components/SlipProvider';
+import { MARKET } from '../../lib/market.mjs';
 
 const GROUPS = [
   ['Deposit limits', [['DEPOSIT_DAY', 'Per day'], ['DEPOSIT_WEEK', 'Per week'], ['DEPOSIT_MONTH', 'Per month']]],
@@ -87,8 +88,8 @@ function LimitRow({ kind, label, limit, onChanged }) {
       <div className="limit-edit">
         <input
           inputMode="numeric"
-          aria-label={`New ${label.toLowerCase()} limit in XAF`}
-          placeholder="Amount in XAF"
+          aria-label={`New ${label.toLowerCase()} limit in ${MARKET.currency}`}
+          placeholder={`Amount in ${MARKET.currency}`}
           value={input}
           onChange={(e) => setInput(e.target.value.replace(/[^\d\s,]/g, ''))}
         />
