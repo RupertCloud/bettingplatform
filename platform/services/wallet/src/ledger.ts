@@ -202,6 +202,19 @@ export class Wallet implements Ledger {
     return withTx(this.pool, (client) => this.postIn(client, request, {}));
   }
 
+  /**
+   * Runs fn in one transaction with a post function bound to it, so a caller's own rows in this schema
+   * and the ledger entry commit or roll back together.
+   */
+  inTx<T>(fn: (client: Client, post: (request: PostingRequest) => Promise<PostedEntry>) => Promise<T>): Promise<T> {
+    return withTx(this.pool, (client) =>
+      fn(client, (request) => {
+        validateRequest(request);
+        return this.postIn(client, request, {});
+      }),
+    );
+  }
+
   async balance(account: AccountRef): Promise<Minor> {
     validateAccount(account);
     const { sql, params } = accountWhere(account);

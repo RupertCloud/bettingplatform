@@ -8,7 +8,7 @@ import {
 } from '@bp/common';
 import { decrypt, encrypt, hashToken, newToken } from './crypto.js';
 import { ageOn, parseIdentifier, normaliseEmail, registrationSchema, type RegistrationInput } from './normalise.js';
-import { RG_ACTOR, RG_STATES, REVOKING_STATES, TRANSITIONS, isAllowed } from './state.js';
+import { ALLOWED_ACTIONS, RG_ACTOR, RG_STATES, REVOKING_STATES, TRANSITIONS, isAllowed, type AccountAction } from './state.js';
 
 const MINUTE = 60_000;
 export const IDLE_TIMEOUT_MS = 30 * MINUTE; // FR-ACC-018
@@ -36,6 +36,19 @@ export type Notification =
   | { kind: 'PASSWORD_RESET'; playerId: PlayerId; email: string; token: string }
   /** Sent to the address used in a registration that clashed with an existing account (SEC-AUTH-008). */
   | { kind: 'REGISTRATION_CONFLICT'; email: string };
+
+export interface PlayerProfile {
+  playerId: PlayerId;
+  username: string;
+  email: string;
+  emailVerified: boolean;
+  state: AccountState;
+  stateUntil: string | null;
+  kycLevel: KycLevel;
+  mfaEnabled: boolean;
+  currency: Currency;
+  allowed: Record<AccountAction, boolean>;
+}
 
 export interface IdentityOptions {
   pool: Pool;
@@ -103,6 +116,7 @@ type PlayerRow = {
   password_hash: string;
   state: AccountState;
   state_until: Date | null;
+  state_before: AccountState | null;
   kyc_level: KycLevel;
   jurisdiction: string;
   currency: Currency;
@@ -205,6 +219,33 @@ export class Identity implements PlayerDirectory {
         });
       }
     });
+  }
+
+  /**
+   * Sends a new verification link to a signed-in player whose address is not verified yet (the first link lasts
+   * 15 minutes). At most one link a minute. Returns false when the address is already verified.
+   */
+  async resendEmailVerification(playerId: PlayerId): Promise<boolean> {
+    const now = this.now();
+    const token = newToken();
+    const email = await withTx(this.pool, async (c) => {
+      const p = await lockPlayer(c, playerId);
+      const verified = (await c.query<{ v: boolean }>('SELECT email_verified_at IS NOT NULL AS v FROM players WHERE id = $1', [playerId])).rows[0]!.v;
+      if (verified) return null;
+      const recent = await c.query(
+        `SELECT 1 FROM one_time_tokens WHERE player_id = $1 AND purpose = 'EMAIL_VERIFY' AND expires_at > $2`,
+        [playerId, new Date(now.getTime() + EMAIL_TOKEN_TTL_MS - MINUTE)],
+      );
+      if (recent.rowCount) throw new AppError('resend_too_soon', 429, 'Please wait a minute before asking for another link.');
+      await c.query(
+        `INSERT INTO one_time_tokens (token_hash, purpose, player_id, expires_at) VALUES ($1, 'EMAIL_VERIFY', $2, $3)`,
+        [hashToken(token), playerId, new Date(now.getTime() + EMAIL_TOKEN_TTL_MS)],
+      );
+      return p.email;
+    });
+    if (email === null) return false;
+    await this.notify({ kind: 'EMAIL_VERIFICATION', playerId, email, token });
+    return true;
   }
 
   // ---------- Login (FR-ACC-008, SEC-AUTH-006/008) ----------
@@ -547,7 +588,9 @@ export class Identity implements PlayerDirectory {
         }
       }
 
-      await c.query('UPDATE players SET state = $2, state_until = $3 WHERE id = $1', [playerId, state, until]);
+      // Entering a restriction from outside one remembers the state to return to; extending keeps it.
+      const before = RG_STATES.has(state) ? (RG_STATES.has(p.state) ? p.state_before : p.state) : null;
+      await c.query('UPDATE players SET state = $2, state_until = $3, state_before = $4 WHERE id = $1', [playerId, state, until, before]);
       await appendAudit(c, {
         playerId, actor, action: 'SET_STATE', reason, ip: opts.ip ?? null, at: now,
         before: { state: p.state, until: p.state_until?.toISOString() ?? null },
@@ -614,6 +657,25 @@ export class Identity implements PlayerDirectory {
     return null;
   }
 
+  /** What a player may see about their own account: state, checks done and what they unlock. */
+  async profile(playerId: PlayerId): Promise<PlayerProfile> {
+    const status = await this.getStatus(playerId); // ends an expired time-out first
+    if (!status) throw new AppError('not_found', 404, 'Player not found.');
+    const r = (await this.pool.query<PlayerRow & { email_verified_at: Date | null }>('SELECT * FROM players WHERE id = $1', [playerId])).rows[0]!;
+    return {
+      playerId: r.id,
+      username: r.username,
+      email: r.email,
+      emailVerified: r.email_verified_at !== null,
+      state: r.state,
+      stateUntil: r.state_until?.toISOString() ?? null,
+      kycLevel: r.kyc_level,
+      mfaEnabled: r.mfa_secret !== null,
+      currency: r.currency,
+      allowed: { ...ALLOWED_ACTIONS[r.state] },
+    };
+  }
+
   // ---------- PlayerDirectory ----------
 
   async getStatus(playerId: PlayerId): Promise<PlayerStatus | null> {
@@ -627,7 +689,8 @@ export class Identity implements PlayerDirectory {
   }
 
   /**
-   * FR-RG-004: a time-out or dated self-exclusion ends on its own at state_until, back to ACTIVE.
+   * FR-RG-004: a time-out or dated self-exclusion ends on its own at state_until, back to the state the
+   * account had before it (a RESTRICTED or unverified account does not come back ACTIVE).
    * Runs lazily on lookup, so no scheduler is needed for a player to bet again.
    */
   private endExpiredRestriction(playerId: PlayerId): Promise<PlayerRow> {
@@ -635,12 +698,13 @@ export class Identity implements PlayerDirectory {
     return withTx(this.pool, async (c) => {
       const p = await lockPlayer(c, playerId);
       if (!RG_STATES.has(p.state) || p.state_until === null || p.state_until > now) return p; // someone else got here first
-      await c.query("UPDATE players SET state = 'ACTIVE', state_until = NULL WHERE id = $1", [playerId]);
+      const restored: AccountState = p.state_before ?? 'ACTIVE';
+      await c.query('UPDATE players SET state = $2, state_until = NULL, state_before = NULL WHERE id = $1', [playerId, restored]);
       await appendAudit(c, {
         playerId, actor: RG_EXPIRY_ACTOR, action: 'SET_STATE', reason: `${p.state} period ended`, ip: null, at: now,
-        before: { state: p.state, until: p.state_until.toISOString() }, after: { state: 'ACTIVE', until: null },
+        before: { state: p.state, until: p.state_until.toISOString() }, after: { state: restored, until: null },
       });
-      return { ...p, state: 'ACTIVE', state_until: null };
+      return { ...p, state: restored, state_until: null, state_before: null };
     });
   }
 

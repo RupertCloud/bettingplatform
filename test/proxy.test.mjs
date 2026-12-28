@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ACCESS_COOKIE,
+  PUBLIC_PATHS,
   REFRESH_COOKIE,
   SIGNED_IN_COOKIE,
   allowedPath,
@@ -112,4 +113,15 @@ test('XAF formatting and slip maths', () => {
   assert.equal(acc, 30000n);
   assert.equal(payout('1000', acc), '3000');
   assert.equal(payout('333', comboOdds(['1.01'])), '336');
+});
+
+test('self-serve journey routes are allowed; staff-only and cancel routes are not', () => {
+  assert.equal(allowedPath('GET', ['v1', 'me']), 'v1/me');
+  assert.equal(allowedPath('POST', ['v1', 'me', 'email', 'resend']), 'v1/me/email/resend');
+  assert.equal(allowedPath('POST', ['v1', 'auth', 'email', 'verify']), 'v1/auth/email/verify');
+  assert.equal(allowedPath('POST', ['v1', 'wallet', 'withdrawals']), 'v1/wallet/withdrawals');
+  assert.equal(allowedPath('GET', ['v1', 'wallet', 'withdrawals']), 'v1/wallet/withdrawals');
+  assert.equal(allowedPath('POST', ['v1', 'wallet', 'withdrawals', '0b7a9c4e-1d2f-4a3b-8c5d-6e7f8a9b0c1d', 'cancel']), null);
+  assert.equal(allowedPath('GET', ['v1', 'finance', 'withdrawals']), null);
+  assert.ok(PUBLIC_PATHS.has('v1/auth/email/verify'));
 });

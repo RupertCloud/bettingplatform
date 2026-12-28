@@ -1,11 +1,16 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { api, describeError, newRequestId } from '../../lib/api';
 import { formatXaf, parseStake } from '../../lib/format.mjs';
 import StatusNote from '../../components/StatusNote';
 import { useSlip } from '../../components/SlipProvider';
 
+const WITHDRAW_MIN = 100n;
+const WITHDRAW_MAX = 10_000_000n;
+const WD_STATUS = { REQUESTED: ['Pending', 'pending'], PAID: ['Paid', 'settled'], CANCELLED: ['Cancelled', 'rejected'], REJECTED: ['Returned to wallet', 'rejected'] };
+const when = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Douala' });
 const DEMO_MIN = 100n;
 const DEMO_MAX = 1_000_000n;
 
@@ -17,7 +22,16 @@ export default function WalletView() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
 
-  const load = useCallback(() => api('/v1/wallet/balances?currency=XAF').then(setBalances), []);
+  const [withdrawals, setWithdrawals] = useState([]);
+  const [out, setOut] = useState('');
+  const [outBusy, setOutBusy] = useState(false);
+  const [outMessage, setOutMessage] = useState(null);
+  const [outRequestId, setOutRequestId] = useState(newRequestId);
+
+  const load = useCallback(() => {
+    api('/v1/wallet/withdrawals').then((r) => r.ok && setWithdrawals(r.data?.withdrawals ?? []));
+    return api('/v1/wallet/balances?currency=XAF').then(setBalances);
+  }, []);
 
   useEffect(() => {
     load();
@@ -40,6 +54,28 @@ export default function WalletView() {
       load();
     } else {
       setMessage({ ok: false, text: describeError(res.error) });
+    }
+  };
+
+  const outValue = parseStake(out);
+  const outValid = outValue !== null && BigInt(outValue) >= WITHDRAW_MIN && BigInt(outValue) <= WITHDRAW_MAX;
+
+  const withdraw = async (e) => {
+    e.preventDefault();
+    if (!outValid || outBusy) return;
+    setOutBusy(true);
+    setOutMessage(null);
+    // The same request id is reused until it succeeds, so a retry after a dropped connection holds the money once.
+    const res = await api('/v1/wallet/withdrawals', { method: 'POST', body: { amount: outValue, requestId: outRequestId } });
+    setOutBusy(false);
+    if (res.ok) {
+      const paid = res.data?.status === 'PAID';
+      setOutMessage({ ok: true, text: paid ? `${formatXaf(outValue)} of demo money has left your wallet.` : `Withdrawal of ${formatXaf(outValue)} requested. We hold it as pending until it is paid out.` });
+      setOut('');
+      setOutRequestId(newRequestId());
+      load();
+    } else {
+      setOutMessage({ ok: false, text: describeError(res.error), account: ['kyc_required', 'account_not_active'].includes(res.error?.code) });
     }
   };
 
@@ -73,7 +109,7 @@ export default function WalletView() {
             Add demo money <span className="demo-tag">DEMO</span>
           </h2>
           <p className="small">
-            This is a demo site. Demo money is not real money: it cannot be withdrawn and has no cash value.
+            This is a demo site. Demo money is not real money and has no cash value.
           </p>
           <label className="field">
             <span>Amount (XAF, 100 to 1,000,000)</span>
@@ -88,6 +124,40 @@ export default function WalletView() {
             {busy ? 'Adding...' : 'Add demo money'}
           </button>
         </form>
+      ) : null}
+
+      <form className="card form" onSubmit={withdraw}>
+        <h2>Withdraw</h2>
+        {demo ? <p className="small">Demo mode: a withdrawal removes demo money from your wallet. Nothing is paid out.</p> : null}
+        <label className="field">
+          <span>Amount (XAF, 100 to 10,000,000)</span>
+          <input inputMode="numeric" autoComplete="off" value={out} onChange={(e) => setOut(e.target.value.replace(/[^\d\s,]/g, ''))} />
+        </label>
+        {outMessage ? (
+          <div className={outMessage.ok ? 'note note-ok' : 'note note-error'} role="status">
+            {outMessage.text} {outMessage.account ? <Link href="/account">My account</Link> : null}
+          </div>
+        ) : null}
+        <button type="submit" className="btn btn-primary btn-block" disabled={!outValid || outBusy}>
+          {outBusy ? 'Sending...' : 'Request withdrawal'}
+        </button>
+      </form>
+
+      {withdrawals.length ? (
+        <section className="card" aria-labelledby="wd-title">
+          <h2 id="wd-title">Recent withdrawals</h2>
+          <ul className="plain-list">
+            {withdrawals.map((w) => (
+              <li key={w.withdrawalId} className="row-between">
+                <span>
+                  {formatXaf(w.amount)} <span className="muted small">{when.format(new Date(w.createdAt))}</span>
+                  {w.reason ? <span className="small muted"> · {w.reason}</span> : null}
+                </span>
+                <span className={`status status-${WD_STATUS[w.status]?.[1] ?? 'open'}`}>{WD_STATUS[w.status]?.[0] ?? w.status}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : null}
     </>
   );

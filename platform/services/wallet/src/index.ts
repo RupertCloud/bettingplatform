@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
 export * from './ledger.js';
+export * from './withdrawals.js';
 export { buildServer, type Identity, type ServerDeps } from './http.js';
 
 /** Postgres schema owned by this service. */

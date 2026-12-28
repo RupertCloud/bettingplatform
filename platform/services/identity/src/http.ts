@@ -170,6 +170,18 @@ export const buildServer = (deps: HttpDeps): FastifyInstance => {
     return reply.status(204).send();
   });
 
+  app.get('/v1/me', async (req, reply) => {
+    const { playerId } = await requirePlayer(req);
+    noStore(reply);
+    return identity.profile(playerId);
+  });
+
+  app.post('/v1/me/email/resend', async (req, reply) => {
+    const { playerId } = await requirePlayer(req);
+    const sent = await identity.resendEmailVerification(playerId);
+    return reply.status(sent ? 202 : 204).send();
+  });
+
   app.get('/v1/me/sessions', async (req) => {
     const { playerId, sessionId } = await requirePlayer(req);
     const sessions = await identity.listSessions(playerId);
