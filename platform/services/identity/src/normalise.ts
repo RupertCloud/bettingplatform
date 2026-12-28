@@ -61,7 +61,20 @@ export const registrationSchema = z
     acceptedPrivacyNotice: z.literal(true),
     ageDeclaration: z.literal(true),
   })
-  .strict();
+  .strict()
+  .superRefine((r, ctx) => {
+    // The markets we serve: residence, jurisdiction and currency must agree, so an account is never opened
+    // in a currency its jurisdiction's rules do not cover.
+    const want = MARKET_CURRENCY[r.jurisdiction];
+    if (want && r.currency !== want) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['currency'], message: `currency must be ${want} for jurisdiction ${r.jurisdiction}` });
+    }
+    if (want && r.country !== r.jurisdiction) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['country'], message: `country must be ${r.jurisdiction} for jurisdiction ${r.jurisdiction}` });
+    }
+  });
+
+const MARKET_CURRENCY: Record<string, string> = { CM: 'XAF', UG: 'UGX' };
 
 export type RegistrationInput = z.input<typeof registrationSchema>;
 export type Registration = z.output<typeof registrationSchema>;

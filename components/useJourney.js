@@ -23,7 +23,7 @@ export function useJourney() {
     const betCount = bets.ok ? (bets.data?.bets ?? []).length : 0;
     const demo = config.ok && config.data?.demo === true;
     const mobileMoney = config.ok && config.data?.mobileMoney?.currency === me.data.currency;
-    setResult({ ok: true, me: me.data, cash, demo, journey: journey({ me: me.data, cash, betCount, demo, mobileMoney }) });
+    setResult({ ok: true, me: me.data, cash, demo, journey: journey({ me: me.data, cash, betCount, demo, mobileMoney, siteCurrency: MARKET.currency }) });
   }, []);
 
   useEffect(() => {

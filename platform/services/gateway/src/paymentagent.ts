@@ -94,7 +94,8 @@ export class PaymentAgent {
         method,
         headers: { authorization: `Bearer ${this.cfg.apiKey}`, 'content-type': 'application/json' },
         ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(20_000),
+        // A GET also answers webhooks, which must reply within 10 s.
+        signal: AbortSignal.timeout(method === 'GET' ? 8_000 : 20_000),
       });
       data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     } catch {
@@ -108,7 +109,7 @@ export class PaymentAgent {
       return { kind: 'record', http: res.status, record: { ...record, status } };
     }
     const code = String((data?.error as { code?: unknown } | undefined)?.code ?? `http_${res.status}`);
-    return { kind: 'error', http: res.status, code, retry: RETRYABLE.has(code) || res.status >= 500 };
+    return { kind: 'error', http: res.status, code, retry: RETRYABLE.has(code) || res.status === 429 || res.status >= 500 };
   }
 }
 
@@ -126,8 +127,11 @@ export const paymentAgentFromEnv = (env: NodeJS.ProcessEnv): PaymentAgentConfig 
   if (!apiKey && !webhookSecret) return undefined;
   if (!apiKey || !KEY.test(apiKey)) throw new Error('PAYMENTAGENT_API_KEY must look like pa_live_... or pa_test_...');
   if (!webhookSecret || !/^whsec_[A-Za-z0-9_-]{20,}$/.test(webhookSecret)) throw new Error('PAYMENTAGENT_WEBHOOK_SECRET must look like whsec_...');
-  if (env.NODE_ENV === 'production' && apiKey.startsWith('pa_test_')) {
-    throw new Error('A PaymentAgent test key is refused when NODE_ENV=production');
+  // A test key is allowed only where NODE_ENV says development or test, or when a staging deploy opts in.
+  // An unset or misspelled NODE_ENV counts as production.
+  const devOrTest = env.NODE_ENV === 'development' || env.NODE_ENV === 'test';
+  if (apiKey.startsWith('pa_test_') && !devOrTest && env.PAYMENTAGENT_ALLOW_TEST_KEY !== 'true') {
+    throw new Error('A PaymentAgent test key is refused unless NODE_ENV is development or test, or PAYMENTAGENT_ALLOW_TEST_KEY=true');
   }
   return { baseUrl: env.PAYMENTAGENT_BASE_URL || DEFAULT_PAYMENTAGENT_URL, apiKey, webhookSecret };
 };

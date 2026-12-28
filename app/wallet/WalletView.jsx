@@ -8,6 +8,7 @@ import StatusNote from '../../components/StatusNote';
 import { useSlip } from '../../components/SlipProvider';
 import { MARKET } from '../../lib/market.mjs';
 import MobileMoneyDeposit from './MobileMoneyDeposit';
+import { currencyNotice } from '../../lib/journey.mjs';
 
 const WD_STATUS = { REQUESTED: ['Pending', 'pending'], PROCESSING: ['Being sent', 'pending'], PAID: ['Paid', 'settled'], CANCELLED: ['Cancelled', 'rejected'], REJECTED: ['Returned to wallet', 'rejected'] };
 const when = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: MARKET.timeZone });
@@ -18,6 +19,7 @@ export default function WalletView() {
   const { signedIn } = useSlip();
   const [balances, setBalances] = useState(null);
   const [config, setConfig] = useState(null);
+  const [accountCurrency, setAccountCurrency] = useState(null);
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
@@ -37,6 +39,7 @@ export default function WalletView() {
   useEffect(() => {
     load();
     api('/v1/config').then(setConfig);
+    api('/v1/me').then((r) => r.ok && setAccountCurrency(r.data?.currency ?? null));
   }, [load, signedIn]);
 
   const value = parseStake(amount);
@@ -92,6 +95,10 @@ export default function WalletView() {
 
   if (!balances) return <p className="muted">Loading your wallet...</p>;
   if (!balances.ok) return <StatusNote result={balances} what="your wallet" />;
+  // Never show another currency's account as an empty balance in this site's currency.
+  if (accountCurrency && accountCurrency !== MARKET.currency) {
+    return <div className="note note-error" role="alert">{currencyNotice(accountCurrency, MARKET.currency)}</div>;
+  }
   const b = balances.data.balances ?? {};
   const demo = config?.ok && config.data?.demo === true;
 

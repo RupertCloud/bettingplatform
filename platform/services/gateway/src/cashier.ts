@@ -176,20 +176,13 @@ export const financeCashierRoutes = (
   };
   const staffView = (w: Withdrawal) => ({
     ...withdrawalView(w), playerId: w.playerId, closedBy: w.closedBy, payoutRef: w.payoutRef,
-    mobileMoney: w.phone ? { phone: `•••${w.phone.slice(-4)}`, reference: w.payoutReference } : null,
+    mobileMoney: w.phoneLast4 ? { phone: `•••${w.phoneLast4}`, reference: w.payoutReference } : null,
   });
 
   app.get('/v1/finance/withdrawals', async (req) => {
     await finance(req);
     return { withdrawals: (await deps.withdrawals.open()).map(staffView) };
   });
-  const notSending = async (id: string) => {
-    const w = await deps.withdrawals.get(id);
-    if (w?.status === 'PROCESSING') {
-      throw new AppError('payout_in_progress', 409, 'PaymentAgent is sending this payout; its result will close it');
-    }
-  };
-
   app.post('/v1/finance/withdrawals/:id/send', async (req) => {
     const staffId = await finance(req);
     const { id } = parse(idParams, req.params);
@@ -200,7 +193,6 @@ export const financeCashierRoutes = (
   app.post('/v1/finance/withdrawals/:id/paid', async (req) => {
     const staffId = await finance(req);
     const { id } = parse(idParams, req.params);
-    await notSending(id);
     const { payoutRef } = parse(paidBody, req.body);
     return staffView(await deps.withdrawals.markPaid(id, staffId, payoutRef));
   });
@@ -208,7 +200,6 @@ export const financeCashierRoutes = (
     const staffId = await finance(req);
     const { id } = parse(idParams, req.params);
     const { reason } = parse(rejectBody, req.body);
-    await notSending(id);
     const w = await deps.withdrawals.reject(id, staffId, reason);
     await deps.rg.recordWithdrawalCancelled(w.playerId, w.currency, w.amount, `withdrawal:${w.id}`, deps.now());
     return staffView(w);
@@ -241,13 +232,10 @@ export const paymentAgentWebhook = async (app: FastifyInstance, mm: MobileMoney,
         log('paymentagent webhook ignored');
         return reply.status(200).send({ ok: true, ignored: true });
       }
-      if (event.event === 'collection.updated') {
-        const d = await mm.depositByReference(data.reference);
-        if (d) await mm.applyCollectionRecord(d.id, data);
-      } else if (event.event === 'payout.updated') {
-        const w = await mm.withdrawalByPayoutReference(data.reference);
-        if (w) await mm.applyPayoutRecord(w.id, data);
-      }
+      // The body is only a hint: the record is fetched again from PaymentAgent before anything changes.
+      const providerId = typeof data.id === 'string' ? data.id : '';
+      if (event.event === 'collection.updated') await mm.onCollectionEvent(data.reference, providerId);
+      else if (event.event === 'payout.updated') await mm.onPayoutEvent(data.reference, providerId);
       return reply.status(200).send({ ok: true });
     });
   });

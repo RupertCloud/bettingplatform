@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, describeError, newRequestId } from '../../lib/api';
 import { formatXaf, parseStake } from '../../lib/format.mjs';
+import { failureText, isFinalError } from '../../lib/deposit.mjs';
 
 const MIN = 1_000n;
 const MAX = 5_000_000n;
@@ -20,24 +21,32 @@ export default function MobileMoneyDeposit({ onPaid }) {
   const [deposit, setDeposit] = useState(null);
   const [error, setError] = useState(null);
   const [requestId, setRequestId] = useState(newRequestId);
+  // Bumped after each poll, so a failed poll is retried instead of ending the polling.
+  const [tick, setTick] = useState(0);
   const started = useRef(0);
+  const timedOut = deposit?.status === 'PENDING' && Date.now() - started.current > POLL_FOR_MS;
 
   const value = parseStake(amount);
   const valid = value !== null && BigInt(value) >= MIN && BigInt(value) <= MAX && phone.replace(/\D/g, '').length >= 9;
 
   // While pending, ask the platform every few seconds (it checks PaymentAgent at most every 15 s).
   useEffect(() => {
-    if (deposit?.status !== 'PENDING') return undefined;
+    if (deposit?.status !== 'PENDING' || timedOut) return undefined;
     const t = setTimeout(async () => {
-      if (Date.now() - started.current > POLL_FOR_MS) return;
       const res = await api(`/v1/wallet/deposits/${deposit.depositId}`);
       if (res.ok) {
         setDeposit(res.data);
         if (res.data.status === 'PAID') onPaid?.();
       }
+      setTick((n) => n + 1);
     }, POLL_MS);
     return () => clearTimeout(t);
-  }, [deposit, onPaid]);
+  }, [deposit, onPaid, tick, timedOut]);
+
+  const checkAgain = () => {
+    started.current = Date.now();
+    setTick((n) => n + 1);
+  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -49,6 +58,9 @@ export default function MobileMoneyDeposit({ onPaid }) {
     setBusy(false);
     if (!res.ok) {
       setError(describeError(res.error));
+      // A refusal is final, so the next try is a new deposit. Only a lost answer (no connection or a server error)
+      // keeps the same request id, so a retry can never send a second prompt.
+      if (isFinalError(res.status)) setRequestId(newRequestId());
       return;
     }
     started.current = Date.now();
@@ -67,7 +79,12 @@ export default function MobileMoneyDeposit({ onPaid }) {
     return (
       <div className="card form">
         <h2>Add money</h2>
-        {s === 'PENDING' ? (
+        {s === 'PENDING' && timedOut ? (
+          <div className="note" role="status">
+            We have not heard back about this payment yet. If you approved it, it will be added to your wallet as soon as it
+            arrives, so do not pay again.
+          </div>
+        ) : s === 'PENDING' ? (
           <div className="note" role="status">
             Check your phone ({deposit.phone}) and approve the payment of {formatXaf(deposit.amountCharged ?? deposit.amount)}.
             {deposit.amountCharged && deposit.amountCharged !== deposit.amount ? ' This includes the Mobile Money fee.' : ''} We are waiting for it.
@@ -78,13 +95,22 @@ export default function MobileMoneyDeposit({ onPaid }) {
           </div>
         ) : (
           <div className="note note-error" role="alert">
-            {FAILURES[deposit.failureCode] ?? 'The payment did not go through. No money was taken.'}
+            {failureText(deposit.failureCode)}
           </div>
         )}
         {s !== 'PENDING' ? (
           <button type="button" className="btn btn-primary btn-block" onClick={again}>
             {s === 'PAID' ? 'Add more' : 'Try again'}
           </button>
+        ) : timedOut ? (
+          <>
+            <button type="button" className="btn btn-primary btn-block" onClick={checkAgain}>
+              Check again
+            </button>
+            <button type="button" className="btn btn-ghost btn-block" onClick={again}>
+              Close
+            </button>
+          </>
         ) : null}
       </div>
     );
@@ -113,9 +139,3 @@ export default function MobileMoneyDeposit({ onPaid }) {
     </form>
   );
 }
-
-const FAILURES = {
-  expired: 'The payment was not approved in time. No money was taken.',
-  rejected: 'The payment could not be started. Check the number and try again.',
-  failed: 'The payment was declined (for example a low balance or wrong PIN). No money was taken.',
-};

@@ -16,6 +16,7 @@ CREATE TABLE deposits (
   created_at      timestamptz NOT NULL,
   updated_at      timestamptz NOT NULL,
   checked_at      timestamptz,
+  rg_passed_at    timestamptz,   -- set once responsible gambling allowed it; never sent to PaymentAgent before
   UNIQUE (player_id, request_id)
 );
 CREATE INDEX deposits_player_idx ON deposits (player_id, created_at DESC);
@@ -25,7 +26,8 @@ CREATE INDEX deposits_pending_idx ON deposits (created_at) WHERE status = 'PENDI
 ALTER TABLE withdrawals DROP CONSTRAINT withdrawals_status_check;
 ALTER TABLE withdrawals ADD CONSTRAINT withdrawals_status_check
   CHECK (status IN ('REQUESTED', 'PROCESSING', 'PAID', 'CANCELLED', 'REJECTED'));
-ALTER TABLE withdrawals ADD COLUMN phone text;               -- +2567XXXXXXXX, needed to send the payout
+ALTER TABLE withdrawals ADD COLUMN phone text;               -- +2567XXXXXXXX, needed to send the payout; cleared on close
+ALTER TABLE withdrawals ADD COLUMN phone_last4 text;
 ALTER TABLE withdrawals ADD COLUMN payout_reference text UNIQUE;
 ALTER TABLE withdrawals ADD COLUMN provider_id text;
 ALTER TABLE withdrawals ADD COLUMN checked_at timestamptz;

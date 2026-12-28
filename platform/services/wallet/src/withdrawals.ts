@@ -19,8 +19,10 @@ export interface Withdrawal {
   closedBy: string | null;
   closeReason: string | null;
   payoutRef: string | null;
-  /** Mobile Money number (+2567...) for a PaymentAgent payout, or null. */
+  /** Mobile Money number (+2567...) for a PaymentAgent payout; cleared once the withdrawal is closed. */
   phone: string | null;
+  /** Last 4 digits of that number, kept after it is cleared. */
+  phoneLast4: string | null;
   payoutReference: string | null;
   providerId: string | null;
 }
@@ -28,13 +30,13 @@ export interface Withdrawal {
 interface Row {
   id: string; player_id: string; request_id: string; currency: Currency; amount: bigint; status: WithdrawalStatus;
   created_at: Date; closed_at: Date | null; closed_by: string | null; close_reason: string | null; payout_ref: string | null;
-  phone: string | null; payout_reference: string | null; provider_id: string | null;
+  phone: string | null; phone_last4: string | null; payout_reference: string | null; provider_id: string | null;
 }
 
 const toWithdrawal = (r: Row): Withdrawal => ({
   id: r.id, playerId: r.player_id, requestId: r.request_id, currency: r.currency, amount: BigInt(r.amount), status: r.status,
   createdAt: r.created_at, closedAt: r.closed_at, closedBy: r.closed_by, closeReason: r.close_reason, payoutRef: r.payout_ref,
-  phone: r.phone, payoutReference: r.payout_reference, providerId: r.provider_id,
+  phone: r.phone, phoneLast4: r.phone_last4, payoutReference: r.payout_reference, providerId: r.provider_id,
 });
 
 const player = (playerId: PlayerId, kind: 'CASH' | 'PENDING_WITHDRAWAL', currency: Currency) =>
@@ -54,14 +56,16 @@ export class Withdrawals {
     const at = this.now();
     return this.wallet.inTx(async (c, post) => {
       const ins = await c.query<Row>(
-        `INSERT INTO withdrawals (id, player_id, request_id, currency, amount, status, created_at, phone)
-         VALUES ($1, $2, $3, $4, $5, 'REQUESTED', $6, $7) ON CONFLICT (player_id, request_id) DO NOTHING RETURNING *`,
-        [randomUUID(), playerId, requestId, currency, amount, at, phone],
+        `INSERT INTO withdrawals (id, player_id, request_id, currency, amount, status, created_at, phone, phone_last4)
+         VALUES ($1, $2, $3, $4, $5, 'REQUESTED', $6, $7, $8) ON CONFLICT (player_id, request_id) DO NOTHING RETURNING *`,
+        [randomUUID(), playerId, requestId, currency, amount, at, phone, phone ? phone.slice(-4) : null],
       );
       const row = ins.rows[0];
       if (!row) {
         const prior = toWithdrawal((await c.query<Row>('SELECT * FROM withdrawals WHERE player_id = $1 AND request_id = $2', [playerId, requestId])).rows[0]!);
-        if (prior.amount !== amount || prior.currency !== currency || prior.phone !== phone) {
+        // A closed withdrawal keeps only the last 4 digits of its number.
+        const samePhone = prior.phone !== null || prior.phoneLast4 === null ? prior.phone === phone : prior.phoneLast4 === phone?.slice(-4);
+        if (prior.amount !== amount || prior.currency !== currency || !samePhone) {
           throw new AppError('idempotency_conflict', 409, 'This request id was used for a different withdrawal');
         }
         return { withdrawal: prior, replayed: true };
@@ -113,13 +117,13 @@ export class Withdrawals {
 
   /**
    * Finance approves a Mobile Money payout: REQUESTED -> PROCESSING with a reference saved before
-   * PaymentAgent is called. A repeat returns the same reference.
+   * PaymentAgent is called. A repeat returns the same reference, with started=false.
    */
-  startPayout(id: string, staffId: string): Promise<Withdrawal> {
+  startPayout(id: string, staffId: string): Promise<{ withdrawal: Withdrawal; started: boolean }> {
     return this.wallet.inTx(async (c) => {
       const cur = (await c.query<Row>('SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE', [id])).rows[0];
       if (!cur) throw new AppError('not_found', 404, 'Withdrawal not found');
-      if (cur.status === 'PROCESSING') return toWithdrawal(cur);
+      if (cur.status === 'PROCESSING') return { withdrawal: toWithdrawal(cur), started: false };
       if (cur.status !== 'REQUESTED') throw new AppError('withdrawal_closed', 409, `Withdrawal is already ${cur.status.toLowerCase()}`);
       if (!cur.phone) throw new AppError('no_mobile_money', 409, 'This withdrawal has no Mobile Money number');
       const ref = cur.payout_reference ?? `WD-${id.replace(/-/g, '').slice(0, 16)}`;
@@ -127,14 +131,17 @@ export class Withdrawals {
         "UPDATE withdrawals SET status = 'PROCESSING', payout_reference = $2, closed_by = $3 WHERE id = $1 RETURNING *",
         [id, ref, `staff:${staffId}`],
       );
-      return toWithdrawal(upd.rows[0]!);
+      return { withdrawal: toWithdrawal(upd.rows[0]!), started: true };
     });
   }
 
-  /** Nothing was sent (bad number, payouts not allowed): back to REQUESTED for finance to decide. */
+  /**
+   * PaymentAgent refused the first send, so nothing was sent: back to REQUESTED for finance to decide.
+   * Never once PaymentAgent has an id for it.
+   */
   async stopPayout(id: string): Promise<void> {
     await this.wallet.inTx((c) =>
-      c.query("UPDATE withdrawals SET status = 'REQUESTED', closed_by = NULL WHERE id = $1 AND status = 'PROCESSING'", [id]),
+      c.query("UPDATE withdrawals SET status = 'REQUESTED', closed_by = NULL WHERE id = $1 AND status = 'PROCESSING' AND provider_id IS NULL", [id]),
     );
   }
 
@@ -154,26 +161,34 @@ export class Withdrawals {
     return this.close(id, 'CANCELLED', `player:${playerId}`, 'Cancelled by the player', null, playerId);
   }
 
-  /** Finance confirms the provider paid it out; payoutRef is the provider's reference. */
-  markPaid(id: string, staffId: string, payoutRef: string): Promise<Withdrawal> {
-    return this.close(id, 'PAID', `staff:${staffId}`, null, payoutRef);
+  /**
+   * Finance confirms the provider paid it out; payoutRef is the provider's reference.
+   * byProvider: PaymentAgent's own result for a PROCESSING payout. Without it a PROCESSING payout is refused.
+   */
+  markPaid(id: string, staffId: string, payoutRef: string, opts: { byProvider?: boolean } = {}): Promise<Withdrawal> {
+    return this.close(id, 'PAID', `staff:${staffId}`, null, payoutRef, undefined, opts.byProvider);
   }
 
-  /** Finance refuses it (for example a failed payout); the money goes back to CASH. */
-  reject(id: string, staffId: string, reason: string): Promise<Withdrawal> {
+  /** Finance refuses it, or PaymentAgent's payout failed (byProvider); the money goes back to CASH. */
+  reject(id: string, staffId: string, reason: string, opts: { byProvider?: boolean } = {}): Promise<Withdrawal> {
     if (!reason.trim()) throw new AppError('reason_required', 400, 'A reason is required');
-    return this.close(id, 'REJECTED', `staff:${staffId}`, reason, null);
+    return this.close(id, 'REJECTED', `staff:${staffId}`, reason, null, undefined, opts.byProvider);
   }
 
   private close(
-    id: string, status: Exclude<WithdrawalStatus, 'REQUESTED'>, by: string, reason: string | null, payoutRef: string | null, ownerId?: PlayerId,
+    id: string, status: Exclude<WithdrawalStatus, 'REQUESTED' | 'PROCESSING'>, by: string, reason: string | null, payoutRef: string | null,
+    ownerId?: PlayerId, byProvider = false,
   ): Promise<Withdrawal> {
     const at = this.now();
     return this.wallet.inTx(async (c: Client, post: (r: PostingRequest) => Promise<unknown>) => {
       const cur = (await c.query<Row>('SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE', [id])).rows[0];
       if (!cur || (ownerId !== undefined && cur.player_id !== ownerId)) throw new AppError('not_found', 404, 'Withdrawal not found');
       if (cur.status === status) return toWithdrawal(cur); // idempotent repeat
-      const from: WithdrawalStatus[] = status === 'CANCELLED' ? ['REQUESTED'] : ['REQUESTED', 'PROCESSING'];
+      // Checked under the row lock: while PaymentAgent sends a payout, only its result may close it.
+      if (cur.status === 'PROCESSING' && !byProvider) {
+        throw new AppError('payout_in_progress', 409, 'PaymentAgent is sending this payout; its result will close it');
+      }
+      const from: WithdrawalStatus[] = byProvider ? ['PROCESSING'] : ['REQUESTED'];
       if (!from.includes(cur.status)) {
         throw new AppError('withdrawal_closed', 409, `Withdrawal is already ${cur.status.toLowerCase()}`);
       }
@@ -193,7 +208,7 @@ export class Withdrawals {
         ],
       });
       const upd = await c.query<Row>(
-        'UPDATE withdrawals SET status = $2, closed_at = $3, closed_by = $4, close_reason = $5, payout_ref = $6 WHERE id = $1 RETURNING *',
+        'UPDATE withdrawals SET status = $2, closed_at = $3, closed_by = $4, close_reason = $5, payout_ref = $6, phone = NULL WHERE id = $1 RETURNING *',
         [id, status, at, by, reason, payoutRef],
       );
       return toWithdrawal(upd.rows[0]!);

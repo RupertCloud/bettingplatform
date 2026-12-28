@@ -33,6 +33,7 @@ export interface Deposit {
 interface DepositRow {
   id: string; player_id: string; request_id: string; reference: string; currency: Currency; amount: bigint; phone_last4: string; phone: string | null;
   status: DepositStatus; provider_id: string | null; failure_code: string | null; amount_charged: bigint | null; created_at: Date;
+  rg_passed_at: Date | null;
 }
 
 const toDeposit = (r: DepositRow): Deposit => ({
@@ -66,6 +67,10 @@ const PLAYER_ERRORS: Record<string, [number, string]> = {
   invalid_phone: [400, 'This is not a Uganda MTN or Airtel Mobile Money number'],
   invalid_amount: [400, 'This amount cannot be paid by Mobile Money'],
 };
+
+/** True only when PaymentAgent's error proves the payment was never created there. */
+const nothingSent = (res: Extract<PaResult, { kind: 'error' }>, firstSend: boolean): boolean =>
+  !res.retry && (firstSend || res.http === 400);
 
 export class MobileMoney {
   constructor(private readonly d: MobileMoneyDeps) {}
@@ -104,14 +109,16 @@ export class MobileMoney {
     });
     if (saved.replayed) return { deposit: toDeposit(saved.row), replayed: true };
 
-    // Responsible gambling counts the deposit now; a failure later records it as declined.
+    // Responsible gambling counts the deposit now; a failure later records it as declined. Until rg_passed_at is
+    // set the deposit is never sent: if this check throws or the process stops here, the check-in job fails it.
     const gate = await this.d.rg.checkAndRecordDeposit(playerId, MOBILE_MONEY_CURRENCY, amount, `deposit:${id}`, at);
     if (!gate.allowed) {
       await this.failDeposit(id, null, gate.code, false);
       throw new AppError(gate.code, 403, gate.detail);
     }
+    await this.d.wallet.inTx((c) => c.query("UPDATE deposits SET rg_passed_at = $2 WHERE id = $1 AND status = 'PENDING'", [id, this.d.now()]));
     const res = await this.d.agent.createCollection({ amount: Number(amount), phone, reference, narration: 'Wallet deposit' });
-    const deposit = await this.applyCollection(id, res);
+    const deposit = await this.applyCollection(id, res, true);
     if (res.kind === 'error' && !res.retry) {
       const [status, text] = PLAYER_ERRORS[res.code] ?? [502, 'The Mobile Money payment could not be started. Please try again.'];
       throw new AppError(res.code in PLAYER_ERRORS ? res.code : 'payment_not_started', status, text);
@@ -143,17 +150,28 @@ export class MobileMoney {
       )).rows[0],
     );
     if (!claimed) return null;
+    if (!claimed.rg_passed_at) {
+      // Responsible gambling never allowed it (its check failed or the process stopped): it was never sent.
+      await this.failDeposit(id, null, 'not_started', true);
+      return this.loadDeposit(id);
+    }
     // No PaymentAgent id means we never heard back: send the same reference again (it never prompts twice).
     const res = claimed.provider_id
       ? await this.d.agent.getCollection(claimed.provider_id)
       : await this.d.agent.createCollection({ amount: Number(claimed.amount), phone: claimed.phone ?? '', reference: claimed.reference, narration: 'Wallet deposit' });
-    return this.applyCollection(id, res);
+    return this.applyCollection(id, res, false);
   }
 
-  /** Applies PaymentAgent's view of a collection. Idempotent: a repeat changes nothing. */
-  async applyCollection(id: string, res: PaResult): Promise<Deposit> {
+  /**
+   * Applies PaymentAgent's view of a collection. Idempotent: a repeat changes nothing.
+   * An error ends the deposit only when it proves nothing was sent: a refusal of the first send, or a 400
+   * (the same body is refused every time). Any other error (404, 401, 429 on a re-check or a re-send) leaves
+   * it PENDING for the next check: the player may still approve the prompt.
+   */
+  async applyCollection(id: string, res: PaResult, firstSend: boolean): Promise<Deposit> {
     if (res.kind === 'error') {
-      if (!res.retry) await this.failDeposit(id, null, res.code, true);
+      if (nothingSent(res, firstSend)) await this.failDeposit(id, null, res.code, true);
+      else if (!res.retry) this.log('mobile money deposit check failed; will check again', { depositId: id, code: res.code });
       return (await this.loadDeposit(id))!;
     }
     return this.applyCollectionRecord(id, res.record);
@@ -174,13 +192,18 @@ export class MobileMoney {
     return rows[0] ? toDeposit(rows[0]) : null;
   }
 
-  /** Pending deposits for the check-in job: older than a minute, not checked in the last 15 s. */
+  /**
+   * Pending deposits for the check-in job: older than a minute, not checked in the last 15 s (in the last hour
+   * once a deposit is an hour old). There is no cut-off, so a late "paid" is still credited.
+   */
   async pendingDeposits(now: Date, limit = 20): Promise<string[]> {
+    const t = (ms: number) => new Date(now.getTime() - ms);
     const { rows } = await this.d.wallet.inTx((c) =>
       c.query<{ id: string }>(
-        `SELECT id FROM deposits WHERE status = 'PENDING' AND created_at < $1 AND created_at > $2
-           AND (checked_at IS NULL OR checked_at < $3) ORDER BY checked_at NULLS FIRST LIMIT $4`,
-        [new Date(now.getTime() - 60_000), new Date(now.getTime() - 24 * 3_600_000), new Date(now.getTime() - 15_000), limit],
+        `SELECT id FROM deposits WHERE status = 'PENDING' AND created_at < $1
+           AND (checked_at IS NULL OR checked_at < CASE WHEN created_at < $2::timestamptz THEN $3::timestamptz ELSE $4::timestamptz END)
+         ORDER BY checked_at NULLS FIRST LIMIT $5`,
+        [t(60_000), t(3_600_000), t(3_600_000), t(15_000), limit],
       ),
     );
     return rows.map((r) => r.id);
@@ -242,27 +265,31 @@ export class MobileMoney {
 
   /** Finance approves: the withdrawal is sent by Mobile Money. Paid or failed arrives by webhook or check-in. */
   async sendPayout(withdrawalId: string, staffId: string): Promise<Withdrawal> {
-    const w = await this.d.withdrawals.startPayout(withdrawalId, staffId);
-    return this.pushPayout(w);
+    const { withdrawal, started } = await this.d.withdrawals.startPayout(withdrawalId, staffId);
+    return this.pushPayout(withdrawal, started);
   }
 
   /** Sends (or re-sends with the same reference) or re-checks a PROCESSING withdrawal. */
-  async pushPayout(w: Withdrawal): Promise<Withdrawal> {
+  async pushPayout(w: Withdrawal, firstSend = false): Promise<Withdrawal> {
     if (w.status !== 'PROCESSING') return w;
     const res = w.providerId
       ? await this.d.agent.getPayout(w.providerId)
       : await this.d.agent.createPayout({ amount: Number(w.amount), phone: w.phone!, reference: w.payoutReference!, narration: 'Withdrawal' });
-    return this.applyPayout(w.id, res);
+    return this.applyPayout(w.id, res, firstSend && !w.providerId);
   }
 
-  async applyPayout(withdrawalId: string, res: PaResult): Promise<Withdrawal> {
+  /** Same rule as deposits: only a proven "nothing was sent" hands the withdrawal back to finance. */
+  async applyPayout(withdrawalId: string, res: PaResult, firstSend: boolean): Promise<Withdrawal> {
     if (res.kind === 'error') {
-      if (!res.retry) {
-        // Nothing was sent: back to finance with the reason.
+      if (nothingSent(res, firstSend)) {
         await this.d.withdrawals.stopPayout(withdrawalId);
         const w = (await this.d.withdrawals.get(withdrawalId))!;
-        throw new AppError('payout_not_sent', 409, `PaymentAgent refused the payout: ${res.code}`, { withdrawal: w.id, code: res.code });
+        if (w.status === 'REQUESTED') {
+          throw new AppError('payout_not_sent', 409, `PaymentAgent refused the payout: ${res.code}`, { withdrawal: w.id, code: res.code });
+        }
       }
+      // It may have been sent: stay PROCESSING and check again.
+      if (!res.retry) this.log('mobile money payout check failed; will check again', { withdrawalId, code: res.code });
       await this.d.withdrawals.notePayout(withdrawalId, null);
       return (await this.d.withdrawals.get(withdrawalId))!;
     }
@@ -272,10 +299,22 @@ export class MobileMoney {
   async applyPayoutRecord(withdrawalId: string, r: PaRecord): Promise<Withdrawal> {
     const w = await this.d.withdrawals.get(withdrawalId);
     if (!w || w.status !== 'PROCESSING') return w!;
-    if (r.status === 'paid') return this.d.withdrawals.markPaid(withdrawalId, 'paymentagent', r.id);
+    if (r.reference !== w.payoutReference) {
+      this.log('mobile money payout record is for another reference: ignored', { withdrawalId });
+      return w;
+    }
+    if (r.status === 'paid') {
+      if (r.currency !== MOBILE_MONEY_CURRENCY || BigInt(r.amount) !== w.amount) {
+        // Never close on a different amount; it stays PROCESSING for finance to settle with the operator.
+        this.log('mobile money payout amount mismatch: needs finance review', { withdrawalId });
+        await this.d.withdrawals.notePayout(withdrawalId, r.id);
+        return (await this.d.withdrawals.get(withdrawalId))!;
+      }
+      return this.d.withdrawals.markPaid(withdrawalId, 'paymentagent', r.id, { byProvider: true });
+    }
     if (r.status === 'failed') {
       // "failed" always means no money left: the amount goes back to the player's cash.
-      const done = await this.d.withdrawals.reject(withdrawalId, 'paymentagent', `Mobile Money payout failed (${r.failureCode ?? 'failed'})`);
+      const done = await this.d.withdrawals.reject(withdrawalId, 'paymentagent', `Mobile Money payout failed (${r.failureCode ?? 'failed'})`, { byProvider: true });
       await this.d.rg.recordWithdrawalCancelled(done.playerId, done.currency, done.amount, `withdrawal:${done.id}`, this.d.now());
       return done;
     }
@@ -283,11 +322,33 @@ export class MobileMoney {
     return (await this.d.withdrawals.get(withdrawalId))!;
   }
 
-  /** The check-in job: finishes what a lost webhook would have left pending. */
+  /**
+   * A webhook is only a hint: the record is fetched again from PaymentAgent with our key before anything changes,
+   * so a forged or replayed event can at most cause a re-check.
+   */
+  async onCollectionEvent(reference: string, providerId: string): Promise<void> {
+    const d = await this.depositByReference(reference);
+    if (!d || d.status !== 'PENDING') return;
+    const res = await this.d.agent.getCollection(d.providerId ?? providerId);
+    if (res.kind === 'record' && res.record.reference === d.reference) await this.applyCollectionRecord(d.id, res.record);
+  }
+
+  async onPayoutEvent(reference: string, providerId: string): Promise<void> {
+    const w = await this.d.withdrawals.byPayoutReference(reference);
+    if (!w || w.status !== 'PROCESSING') return;
+    const res = await this.d.agent.getPayout(w.providerId ?? providerId);
+    if (res.kind === 'record') await this.applyPayoutRecord(w.id, res.record);
+  }
+
+  /** The check-in job: finishes what a lost webhook would have left pending. One failure does not stop the run. */
   async reconcile(now: Date): Promise<number> {
     let n = 0;
     for (const id of await this.pendingDeposits(now)) {
-      await this.checkDeposit(id);
+      try {
+        await this.checkDeposit(id);
+      } catch (err) {
+        this.log('mobile money deposit check failed', { depositId: id, code: (err as AppError).code });
+      }
       n++;
     }
     for (const w of await this.d.withdrawals.processing()) {
