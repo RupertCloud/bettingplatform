@@ -10,7 +10,8 @@ import { type Identity, type IdentityOptions, buildServer as identityServer, pla
 import { type ResponsibleGambling, buildServer as rgServer } from '@bp/rg';
 import type { Settlement } from '@bp/settlement';
 import { type Wallet, buildServer as walletServer } from '@bp/wallet';
-import { playerCashierRoutes } from './cashier.js';
+import { paymentAgentWebhook, playerCashierRoutes } from './cashier.js';
+import type { PaymentAgentConfig } from './paymentagent.js';
 import { buildServices, SERVICES, type ServiceName } from './services.js';
 import {
   DEMO_REFRESH_MS,
@@ -33,6 +34,8 @@ export interface GatewayOptions {
   mfaKey?: Buffer;
   /** Sends verification and password-reset emails. Without it no email leaves the platform. */
   notify?: IdentityOptions['notify'];
+  /** Uganda Mobile Money (UGX) through PaymentAgent. */
+  paymentAgent?: PaymentAgentConfig;
   /** Prepended to each service's schema name; tests use it for throwaway schemas. */
   schemaPrefix?: string;
   logger?: boolean;
@@ -124,11 +127,12 @@ const depositBody = z
 /** Builds every service, runs their migrations, and returns the public app (not yet listening). */
 export const buildGateway = async (opts: GatewayOptions): Promise<Gateway> => {
   const now = opts.now ?? (() => new Date());
-  const { schemas, identity, wallet, withdrawals, catalogue, rg, betting, settlement, end: endPools } = await buildServices({
+  const { schemas, identity, wallet, withdrawals, mobileMoney, catalogue, rg, betting, settlement, end: endPools } = await buildServices({
     databaseUrl: opts.databaseUrl,
     demo: opts.demo,
     ...(opts.mfaKey ? { mfaKey: opts.mfaKey } : {}),
     ...(opts.notify ? { notify: opts.notify } : {}),
+    ...(opts.paymentAgent ? { paymentAgent: opts.paymentAgent } : {}),
     ...(opts.schemaPrefix ? { schemaPrefix: opts.schemaPrefix } : {}),
     now,
   });
@@ -160,7 +164,11 @@ export const buildGateway = async (opts: GatewayOptions): Promise<Gateway> => {
   }
 
   app.get('/healthz', async () => ({ status: 'ok' }));
-  app.get('/v1/config', async () => ({ demo: opts.demo, currency: 'XAF', jurisdiction: 'CM' }));
+  app.get('/v1/config', async () => ({
+    demo: opts.demo, currency: 'XAF', jurisdiction: 'CM',
+    // Accounts in this currency can deposit and withdraw by Mobile Money.
+    mobileMoney: mobileMoney ? { currency: 'UGX', provider: 'PaymentAgent', test: mobileMoney.mode === 'test' } : null,
+  }));
 
   // Forwarded routes take the body as raw bytes, so each service parses and validates it exactly as it would alone.
   await app.register(async (proxy) => {
@@ -194,7 +202,8 @@ export const buildGateway = async (opts: GatewayOptions): Promise<Gateway> => {
     }
   });
 
-  playerCashierRoutes(app, { identity, rg, withdrawals, now, demo: opts.demo }, authenticate);
+  playerCashierRoutes(app, { identity, rg, withdrawals, now, demo: opts.demo, mobileMoney }, authenticate);
+  if (mobileMoney) await paymentAgentWebhook(app, mobileMoney, (m) => app.log.warn(m));
 
   let refresh: NodeJS.Timeout | undefined;
   app.addHook('onClose', async () => {

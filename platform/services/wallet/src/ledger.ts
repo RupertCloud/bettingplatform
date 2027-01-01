@@ -48,7 +48,7 @@ const MAX_TEXT = 200;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Four-eyes thresholds for manual adjustments, per currency (FR-WAL-011). */
-export const DEFAULT_ADJUSTMENT_THRESHOLDS: Partial<Record<Currency, Minor>> = { XAF: 100_000n };
+export const DEFAULT_ADJUSTMENT_THRESHOLDS: Partial<Record<Currency, Minor>> = { XAF: 100_000n, UGX: 600_000n };
 
 export interface WalletOptions {
   now?: () => Date;

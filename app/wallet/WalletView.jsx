@@ -6,11 +6,12 @@ import { api, describeError, newRequestId } from '../../lib/api';
 import { formatXaf, parseStake } from '../../lib/format.mjs';
 import StatusNote from '../../components/StatusNote';
 import { useSlip } from '../../components/SlipProvider';
+import { MARKET } from '../../lib/market.mjs';
+import MobileMoneyDeposit from './MobileMoneyDeposit';
+import { currencyNotice } from '../../lib/journey.mjs';
 
-const WITHDRAW_MIN = 100n;
-const WITHDRAW_MAX = 10_000_000n;
-const WD_STATUS = { REQUESTED: ['Pending', 'pending'], PAID: ['Paid', 'settled'], CANCELLED: ['Cancelled', 'rejected'], REJECTED: ['Returned to wallet', 'rejected'] };
-const when = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Douala' });
+const WD_STATUS = { REQUESTED: ['Pending', 'pending'], PROCESSING: ['Being sent', 'pending'], PAID: ['Paid', 'settled'], CANCELLED: ['Cancelled', 'rejected'], REJECTED: ['Returned to wallet', 'rejected'] };
+const when = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: MARKET.timeZone });
 const DEMO_MIN = 100n;
 const DEMO_MAX = 1_000_000n;
 
@@ -18,6 +19,7 @@ export default function WalletView() {
   const { signedIn } = useSlip();
   const [balances, setBalances] = useState(null);
   const [config, setConfig] = useState(null);
+  const [accountCurrency, setAccountCurrency] = useState(null);
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
@@ -27,15 +29,17 @@ export default function WalletView() {
   const [outBusy, setOutBusy] = useState(false);
   const [outMessage, setOutMessage] = useState(null);
   const [outRequestId, setOutRequestId] = useState(newRequestId);
+  const [outPhone, setOutPhone] = useState('');
 
   const load = useCallback(() => {
     api('/v1/wallet/withdrawals').then((r) => r.ok && setWithdrawals(r.data?.withdrawals ?? []));
-    return api('/v1/wallet/balances?currency=XAF').then(setBalances);
+    return api(`/v1/wallet/balances?currency=${MARKET.currency}`).then(setBalances);
   }, []);
 
   useEffect(() => {
     load();
     api('/v1/config').then(setConfig);
+    api('/v1/me').then((r) => r.ok && setAccountCurrency(r.data?.currency ?? null));
   }, [load, signedIn]);
 
   const value = parseStake(amount);
@@ -57,8 +61,13 @@ export default function WalletView() {
     }
   };
 
+  const demoOn = config?.ok && config.data?.demo === true;
+  // Real Mobile Money for this site's currency: deposits by prompt, withdrawals to a phone number.
+  const mm = !demoOn && config?.ok && config.data?.mobileMoney?.currency === MARKET.currency;
+  const [wMin, wMax] = mm ? [500n, 5_000_000n] : [100n, 10_000_000n];
   const outValue = parseStake(out);
-  const outValid = outValue !== null && BigInt(outValue) >= WITHDRAW_MIN && BigInt(outValue) <= WITHDRAW_MAX;
+  const outValid =
+    outValue !== null && BigInt(outValue) >= wMin && BigInt(outValue) <= wMax && (!mm || outPhone.replace(/\D/g, '').length >= 9);
 
   const withdraw = async (e) => {
     e.preventDefault();
@@ -66,11 +75,16 @@ export default function WalletView() {
     setOutBusy(true);
     setOutMessage(null);
     // The same request id is reused until it succeeds, so a retry after a dropped connection holds the money once.
-    const res = await api('/v1/wallet/withdrawals', { method: 'POST', body: { amount: outValue, requestId: outRequestId } });
+    const res = await api('/v1/wallet/withdrawals', { method: 'POST', body: { amount: outValue, requestId: outRequestId, ...(mm ? { phone: outPhone } : {}) } });
     setOutBusy(false);
     if (res.ok) {
       const paid = res.data?.status === 'PAID';
-      setOutMessage({ ok: true, text: paid ? `${formatXaf(outValue)} of demo money has left your wallet.` : `Withdrawal of ${formatXaf(outValue)} requested. We hold it as pending until it is paid out.` });
+      setOutMessage({
+        ok: true,
+        text: paid
+          ? `${formatXaf(outValue)} of demo money has left your wallet.`
+          : `Withdrawal of ${formatXaf(outValue)} requested. We hold it as pending until it is paid out${mm ? ' to your Mobile Money' : ''}.`,
+      });
       setOut('');
       setOutRequestId(newRequestId());
       load();
@@ -81,6 +95,10 @@ export default function WalletView() {
 
   if (!balances) return <p className="muted">Loading your wallet...</p>;
   if (!balances.ok) return <StatusNote result={balances} what="your wallet" />;
+  // Never show another currency's account as an empty balance in this site's currency.
+  if (accountCurrency && accountCurrency !== MARKET.currency) {
+    return <div className="note note-error" role="alert">{currencyNotice(accountCurrency, MARKET.currency)}</div>;
+  }
   const b = balances.data.balances ?? {};
   const demo = config?.ok && config.data?.demo === true;
 
@@ -112,7 +130,7 @@ export default function WalletView() {
             This is a demo site. Demo money is not real money and has no cash value.
           </p>
           <label className="field">
-            <span>Amount (XAF, 100 to 1,000,000)</span>
+            <span>Amount ({MARKET.currency}, 100 to 1,000,000)</span>
             <input inputMode="numeric" autoComplete="off" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^\d\s,]/g, ''))} />
           </label>
           {message ? (
@@ -126,11 +144,19 @@ export default function WalletView() {
         </form>
       ) : null}
 
+      {mm ? <MobileMoneyDeposit onPaid={load} /> : null}
+
       <form className="card form" onSubmit={withdraw}>
         <h2>Withdraw</h2>
         {demo ? <p className="small">Demo mode: a withdrawal removes demo money from your wallet. Nothing is paid out.</p> : null}
+        {mm ? (
+          <label className="field">
+            <span>Mobile Money number to pay (one you have added money from)</span>
+            <input inputMode="tel" autoComplete="tel" placeholder="07XX XXX XXX" value={outPhone} onChange={(e) => setOutPhone(e.target.value.replace(/[^\d\s+]/g, ''))} />
+          </label>
+        ) : null}
         <label className="field">
-          <span>Amount (XAF, 100 to 10,000,000)</span>
+          <span>Amount ({MARKET.currency}, {mm ? '500 to 5,000,000' : '100 to 10,000,000'})</span>
           <input inputMode="numeric" autoComplete="off" value={out} onChange={(e) => setOut(e.target.value.replace(/[^\d\s,]/g, ''))} />
         </label>
         {outMessage ? (

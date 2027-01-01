@@ -51,7 +51,7 @@ const rulesBody = z
   .strict();
 const approvalBody = z.object({ reason }).strict();
 const affordabilityBody = z
-  .object({ approvedAmount: decimal, currency: z.enum(['XAF', 'EUR', 'USD']), reason })
+  .object({ approvedAmount: decimal, currency: z.enum(['XAF', 'EUR', 'USD', 'UGX']), reason })
   .strict();
 
 const sendProblem = (reply: FastifyReply, err: unknown): FastifyReply => {

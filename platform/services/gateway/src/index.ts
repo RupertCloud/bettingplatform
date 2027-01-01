@@ -5,3 +5,5 @@ export { buildOps, opsJobs, parseStaffTokens, settleRecentMarkets, type Ops, typ
 export { runOnce, startJobs, type Job } from './jobs.js';
 export { emailNotifier, renderEmail, RESEND_URL, type EmailConfig } from './notify.js';
 export { MAX_WITHDRAWAL, MIN_WITHDRAWAL } from './cashier.js';
+export { MobileMoney, depositView, MOBILE_MONEY_CURRENCY } from './mobile-money.js';
+export { PaymentAgent, maskPhone, normaliseUgPhone, paymentAgentFromEnv, verifySignature, type PaRecord, type PaResult, type PaymentAgentConfig } from './paymentagent.js';

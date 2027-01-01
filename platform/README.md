@@ -42,6 +42,7 @@ routes return 404. `GET /healthz` is the health check and `GET /v1/config` tells
 | `TRUST_PROXY` | `false` | `true`, or comma-separated proxy addresses or CIDRs, so client IPs come from `X-Forwarded-For` |
 | `MFA_KEY` | random | 32 bytes, base64, encrypting MFA secrets at rest. Required when `NODE_ENV=production`; elsewhere a random key means MFA enrolments are lost on restart. The ops service must use the same key |
 | `EMAIL_API_KEY`, `EMAIL_FROM`, `SITE_URL` | none | Resend API key, sender address and the player site's URL. Verification, password-reset and registration-clash emails link to `SITE_URL/verify-email` and `SITE_URL/reset-password`. Required when `NODE_ENV=production` (outside demo mode): without them no new player can confirm an email or reset a password |
+| `PAYMENTAGENT_API_KEY`, `PAYMENTAGENT_WEBHOOK_SECRET` | none | Uganda Mobile Money (UGX) through PaymentAgent. Set both, on the gateway and on ops, from Secret Manager; neither set means Mobile Money is off. A `pa_test_` key is refused unless `NODE_ENV` is `development` or `test`; a staging deploy that uses one sets `PAYMENTAGENT_ALLOW_TEST_KEY=true`. `PAYMENTAGENT_BASE_URL` overrides the default `https://paymentagent--ridelinkx.us-east4.hosted.app`. Give PaymentAgent the webhook URL `https://<gateway>/v1/payments/paymentagent-webhook` |
 
 Locally:
 
@@ -87,9 +88,17 @@ It must never be public. It serves:
 - **Finance payout queue**: `GET /v1/finance/withdrawals` (oldest first), `POST /v1/finance/withdrawals/:id/paid`
   with the provider's `payoutRef`, and `POST /v1/finance/withdrawals/:id/reject` with a reason (money goes back
   to the player's cash). Players request withdrawals on the gateway (`POST /v1/wallet/withdrawals`, FULL KYC).
+- **Mobile Money payouts**: `POST /v1/finance/withdrawals/:id/send` sends an approved UGX withdrawal through
+  PaymentAgent (reference saved first; a retry reuses it). It closes as PAID or, on `failed`, returns the money
+  to the player. While it is being sent, `paid` and `reject` by hand are refused. Finance approval is the
+  platform's payout limit check: PaymentAgent enforces none.
+  A player can withdraw only to a Mobile Money number they have a PAID deposit from (a per-player hash is kept,
+  not the number). A payout over 1,000,000 UGX needs `send` from two different finance users: the first call
+  records the approval (`awaitingSecondApproval: true`), the second sends it.
 - **Timed jobs**, each under a Postgres advisory lock so it runs on one instance at a time: stale-feed
   suspension (1 s), pre-match close (10 s), PENDING bet recovery (30 s), settling OPEN bets whose results
-  arrived first (60 s), settling markets (60 s) and expiring unapproved manual actions (5 min).
+  arrived first (60 s), settling markets (60 s), expiring unapproved manual actions (5 min) and, with
+  PaymentAgent on, finishing Mobile Money deposits and payouts whose webhook was lost (30 s).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

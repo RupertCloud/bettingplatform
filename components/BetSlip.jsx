@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api, describeError, newRequestId } from '../lib/api';
 import { comboOdds, displayOdds, formatOdds, formatXaf, parseOdds, parseStake, payout } from '../lib/format.mjs';
+import { MARKET } from '../lib/market.mjs';
 import { afterResponse, nextAttempt, slipSignature } from '../lib/slip.mjs';
 import { useSlip } from './SlipProvider';
 
@@ -53,7 +54,7 @@ export default function BetSlip() {
       method: 'POST',
       headers: { 'idempotency-key': requestId },
       body: {
-        currency: 'XAF',
+        currency: MARKET.currency,
         legs: items.map((i) => ({ selectionId: i.selectionId, odds: i.odds })),
         combinationSizes: [acca ? items.length : 1],
         unitStake: stake,
@@ -148,7 +149,7 @@ export default function BetSlip() {
             ) : null}
 
             <label className="field">
-              <span>{acca ? 'Stake (XAF)' : 'Stake per single (XAF)'}</span>
+              <span>{acca ? `Stake (${MARKET.currency})` : `Stake per single (${MARKET.currency})`}</span>
               <input
                 inputMode="numeric"
                 autoComplete="off"

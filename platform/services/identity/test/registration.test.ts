@@ -31,6 +31,13 @@ describe('registration', () => {
     expect(await errCode(h.identity.register(registration({ currency: 'GBP' as 'EUR' })))).toBe('validation_error');
   });
 
+  it('refuses a market whose country, jurisdiction and currency disagree', async () => {
+    expect(await errCode(h.identity.register(registration({ currency: 'UGX' })))).toBe('validation_error');
+    expect(await errCode(h.identity.register(registration({ country: 'UG' })))).toBe('validation_error');
+    expect(await errCode(h.identity.register(registration({ country: 'UG', jurisdiction: 'UG', currency: 'XAF' })))).toBe('validation_error');
+    expect(await h.identity.register(registration({ country: 'UG', jurisdiction: 'UG', currency: 'UGX' }))).toMatchObject({ created: true });
+  });
+
   it('FR-ACC-004 enforces uniqueness after normalisation without revealing it (SEC-AUTH-008)', async () => {
     const first = registration({ phone: '+237699000001' });
     await h.identity.register(first);

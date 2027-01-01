@@ -10,6 +10,8 @@ import { ResponsibleGambling, type Clock } from '@bp/rg';
 import { Settlement } from '@bp/settlement';
 import { Wallet, Withdrawals } from '@bp/wallet';
 import { DemoIdentity, FEED_SOURCE } from './demo.js';
+import { MobileMoney } from './mobile-money.js';
+import { PaymentAgent, type PaymentAgentConfig } from './paymentagent.js';
 
 export const SERVICES = ['identity', 'wallet', 'catalogue', 'rg', 'betting', 'settlement'] as const;
 export type ServiceName = (typeof SERVICES)[number];
@@ -24,6 +26,8 @@ export interface ServiceOptions {
   /** Result feeds that must agree before a result confirms automatically (default 2). */
   resultSources?: 1 | 2;
   notify?: IdentityOptions['notify'];
+  /** Uganda Mobile Money (UGX) through PaymentAgent. Without it there are no real deposits or payouts. */
+  paymentAgent?: PaymentAgentConfig;
   now?: () => Date;
 }
 
@@ -33,6 +37,7 @@ export interface Services {
   identity: Identity;
   wallet: Wallet;
   withdrawals: Withdrawals;
+  mobileMoney: MobileMoney | null;
   catalogue: CatalogueService;
   rg: ResponsibleGambling;
   betting: BettingService;
@@ -92,11 +97,18 @@ export const buildServices = async (opts: ServiceOptions): Promise<Services> => 
     ledger: wallet,
     clock,
     config: {
-      limits: { XAF: { global: { minStake: 100n, maxStake: 5_000_000n, maxPayout: 100_000_000n } } },
+      limits: {
+        XAF: { global: { minStake: 100n, maxStake: 5_000_000n, maxPayout: 100_000_000n } },
+        // Proposed Uganda limits (about the same value in EUR); confirm with the operator before a Uganda launch.
+        UGX: { global: { minStake: 500n, maxStake: 20_000_000n, maxPayout: 400_000_000n } },
+      },
     },
   });
   const settlement = new Settlement({
     pool: pools.settlement, bets: betting, ledger: wallet, rg, now, resultSources: opts.resultSources ?? 2,
   });
-  return { schemas, pools, identity, wallet, withdrawals, catalogue, rg, betting, settlement, end };
+  const mobileMoney = opts.paymentAgent
+    ? new MobileMoney({ agent: new PaymentAgent(opts.paymentAgent), wallet, withdrawals, rg, now })
+    : null;
+  return { schemas, pools, identity, wallet, withdrawals, mobileMoney, catalogue, rg, betting, settlement, end };
 };

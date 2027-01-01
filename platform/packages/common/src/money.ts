@@ -3,12 +3,13 @@ import { AppError } from './errors.js';
 // Money is always an integer count of minor units (SRS CON-01).
 export type Minor = bigint;
 
-export type Currency = 'XAF' | 'EUR' | 'USD';
+export type Currency = 'XAF' | 'EUR' | 'USD' | 'UGX';
 
 export const CURRENCY_DECIMALS: Record<Currency, number> = {
   XAF: 0,
   EUR: 2,
   USD: 2,
+  UGX: 0, // Uganda shilling: whole shillings only (Mobile Money through PaymentAgent)
 };
 
 export const isCurrency = (value: unknown): value is Currency =>

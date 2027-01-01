@@ -127,6 +127,8 @@ export const opsJobs = (s: Services): Job[] => [
   { name: 'settlement.sweepOpenBets', everyMs: 60_000, run: (now) => s.settlement.sweepOpenBets(now) },
   { name: 'catalogue.settleMarkets', everyMs: 60_000, run: (now) => settleRecentMarkets(s, now) },
   { name: 'settlement.expireManualActions', everyMs: 300_000, run: (now) => s.settlement.expireManualActions(now) },
+  // Finishes Mobile Money deposits and payouts whose webhook was lost (PaymentAgent retries only 3 times).
+  ...(s.mobileMoney ? [{ name: 'payments.reconcile', everyMs: 30_000, run: (now: Date) => s.mobileMoney!.reconcile(now) }] : []),
 ];
 
 /** Marks markets SETTLED for selections confirmed in the last day (covers trader confirms and manual actions). */
@@ -240,7 +242,7 @@ export const buildOps = async (opts: OpsOptions): Promise<Ops> => {
     });
   });
 
-  financeCashierRoutes(app, { rg: services.rg, withdrawals: services.withdrawals, now: () => new Date() }, authenticate);
+  financeCashierRoutes(app, { rg: services.rg, withdrawals: services.withdrawals, mobileMoney: services.mobileMoney, now: () => new Date() }, authenticate);
 
   // Staff routes: forwarded to each service's own app, which validates the body and checks the role.
   app.route({

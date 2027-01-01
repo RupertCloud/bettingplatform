@@ -124,4 +124,8 @@ test('self-serve journey routes are allowed; staff-only and cancel routes are no
   assert.equal(allowedPath('POST', ['v1', 'wallet', 'withdrawals', '0b7a9c4e-1d2f-4a3b-8c5d-6e7f8a9b0c1d', 'cancel']), null);
   assert.equal(allowedPath('GET', ['v1', 'finance', 'withdrawals']), null);
   assert.ok(PUBLIC_PATHS.has('v1/auth/email/verify'));
+  assert.equal(allowedPath('POST', ['v1', 'wallet', 'deposits']), 'v1/wallet/deposits');
+  assert.equal(allowedPath('GET', ['v1', 'wallet', 'deposits', '0b7a9c4e-1d2f-4a3b-8c5d-6e7f8a9b0c1d']), 'v1/wallet/deposits/0b7a9c4e-1d2f-4a3b-8c5d-6e7f8a9b0c1d');
+  // PaymentAgent calls the gateway directly; the browser never reaches the webhook.
+  assert.equal(allowedPath('POST', ['v1', 'payments', 'paymentagent-webhook']), null);
 });

@@ -76,7 +76,7 @@ describe('gateway in demo mode', () => {
     expect(health.json()).toEqual({ status: 'ok' });
     const config = await s.gw.app.inject({ method: 'GET', url: '/v1/config' });
     expect(config.statusCode).toBe(200);
-    expect(config.json()).toEqual({ demo: true, currency: 'XAF', jurisdiction: 'CM' });
+    expect(config.json()).toEqual({ demo: true, currency: 'XAF', jurisdiction: 'CM', mobileMoney: null });
   });
 
   it('register, login, deposit (idempotent), browse fixtures, bet, list bets, balance reflects the stake', async () => {
@@ -97,7 +97,7 @@ describe('gateway in demo mode', () => {
     ]);
 
     const config = await app.inject({ method: 'GET', url: '/v1/config', headers: bearer(token) });
-    expect(config.json()).toEqual({ demo: true, currency: 'XAF', jurisdiction: 'CM' });
+    expect(config.json()).toEqual({ demo: true, currency: 'XAF', jurisdiction: 'CM', mobileMoney: null });
 
     // Deposit, then replay with the same requestId: credited once.
     const requestId = randomUUID();
@@ -234,7 +234,7 @@ describe('gateway with demo mode off', () => {
 
   it('has no demo routes or fixtures, and registration leaves the player pending verification', async () => {
     const { app } = s.gw;
-    expect((await app.inject({ method: 'GET', url: '/v1/config' })).json()).toEqual({ demo: false, currency: 'XAF', jurisdiction: 'CM' });
+    expect((await app.inject({ method: 'GET', url: '/v1/config' })).json()).toEqual({ demo: false, currency: 'XAF', jurisdiction: 'CM', mobileMoney: null });
 
     const body = registration();
     const reg = await app.inject({ method: 'POST', url: '/v1/auth/register', payload: body });
