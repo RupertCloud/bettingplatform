@@ -92,6 +92,9 @@ It must never be public. It serves:
   PaymentAgent (reference saved first; a retry reuses it). It closes as PAID or, on `failed`, returns the money
   to the player. While it is being sent, `paid` and `reject` by hand are refused. Finance approval is the
   platform's payout limit check: PaymentAgent enforces none.
+  A player can withdraw only to a Mobile Money number they have a PAID deposit from (a per-player hash is kept,
+  not the number). A payout over 1,000,000 UGX needs `send` from two different finance users: the first call
+  records the approval (`awaitingSecondApproval: true`), the second sends it.
 - **Timed jobs**, each under a Postgres advisory lock so it runs on one instance at a time: stale-feed
   suspension (1 s), pre-match close (10 s), PENDING bet recovery (30 s), settling OPEN bets whose results
   arrived first (60 s), settling markets (60 s), expiring unapproved manual actions (5 min) and, with

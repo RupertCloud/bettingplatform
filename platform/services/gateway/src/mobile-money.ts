@@ -1,6 +1,6 @@
 // Mobile Money deposits and payouts through PaymentAgent (Uganda, UGX). Money reaches a player's CASH only
 // when PaymentAgent says a collection is "paid" for exactly the amount asked, by webhook or by a check-in.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AppError, fromMinor, type Currency, type Minor, type PlayerId } from '@bp/common';
 import type { ResponsibleGambling } from '@bp/rg';
 import type { Wallet, Withdrawal, Withdrawals } from '@bp/wallet';
@@ -12,6 +12,10 @@ export const MAX_MM_DEPOSIT = 5_000_000n;
 /** PaymentAgent's payout range. */
 export const MIN_MM_PAYOUT = 500n;
 export const MAX_MM_PAYOUT = 5_000_000n;
+/** Payouts above this need two different finance users (Amonte, 1 Jan 2027). */
+export const MM_SECOND_APPROVAL_OVER = 1_000_000n;
+/** Per-player hash of a number, so a paid deposit can prove it without keeping the number. */
+const phoneHash = (playerId: PlayerId, phone: string): string => createHash('sha256').update(`${playerId}:${phone}`).digest('hex');
 const PAYMENTAGENT_ACTOR = 'system:paymentagent';
 
 export type DepositStatus = 'PENDING' | 'PAID' | 'FAILED';
@@ -98,9 +102,9 @@ export class MobileMoney {
     const reference = `DEP-${id.replace(/-/g, '').slice(0, 16)}`;
     const saved = await this.d.wallet.inTx(async (c) => {
       const ins = await c.query<DepositRow>(
-        `INSERT INTO deposits (id, player_id, request_id, reference, currency, amount, phone_last4, phone, status, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', $9, $9) ON CONFLICT (player_id, request_id) DO NOTHING RETURNING *`,
-        [id, playerId, requestId, reference, MOBILE_MONEY_CURRENCY, amount, phone.slice(-4), phone, at],
+        `INSERT INTO deposits (id, player_id, request_id, reference, currency, amount, phone_last4, phone, phone_hash, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING', $10, $10) ON CONFLICT (player_id, request_id) DO NOTHING RETURNING *`,
+        [id, playerId, requestId, reference, MOBILE_MONEY_CURRENCY, amount, phone.slice(-4), phone, phoneHash(playerId, phone), at],
       );
       if (ins.rows[0]) return { row: ins.rows[0], replayed: false };
       const prior = (await c.query<DepositRow>('SELECT * FROM deposits WHERE player_id = $1 AND request_id = $2', [playerId, requestId])).rows[0]!;
@@ -124,6 +128,14 @@ export class MobileMoney {
       throw new AppError(res.code in PLAYER_ERRORS ? res.code : 'payment_not_started', status, text);
     }
     return { deposit, replayed: false };
+  }
+
+  /** Payouts go only to a number the player has paid in from (Amonte, 1 Jan 2027). */
+  async isProvenNumber(playerId: PlayerId, phone: string): Promise<boolean> {
+    const { rows } = await this.d.wallet.inTx((c) =>
+      c.query("SELECT 1 FROM deposits WHERE player_id = $1 AND status = 'PAID' AND phone_hash = $2 LIMIT 1", [playerId, phoneHash(playerId, phone)]),
+    );
+    return rows.length > 0;
   }
 
   async listDeposits(playerId: PlayerId, limit = 20): Promise<Deposit[]> {
@@ -265,7 +277,8 @@ export class MobileMoney {
 
   /** Finance approves: the withdrawal is sent by Mobile Money. Paid or failed arrives by webhook or check-in. */
   async sendPayout(withdrawalId: string, staffId: string): Promise<Withdrawal> {
-    const { withdrawal, started } = await this.d.withdrawals.startPayout(withdrawalId, staffId);
+    const { withdrawal, started, awaitingSecond } = await this.d.withdrawals.startPayout(withdrawalId, staffId, MM_SECOND_APPROVAL_OVER);
+    if (awaitingSecond) return withdrawal;
     return this.pushPayout(withdrawal, started);
   }
 

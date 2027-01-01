@@ -23,6 +23,8 @@ export interface Withdrawal {
   phone: string | null;
   /** Last 4 digits of that number, kept after it is cleared. */
   phoneLast4: string | null;
+  /** A large payout's first finance approval; a different person must give the second. */
+  firstApprovedBy: string | null;
   payoutReference: string | null;
   providerId: string | null;
 }
@@ -30,13 +32,13 @@ export interface Withdrawal {
 interface Row {
   id: string; player_id: string; request_id: string; currency: Currency; amount: bigint; status: WithdrawalStatus;
   created_at: Date; closed_at: Date | null; closed_by: string | null; close_reason: string | null; payout_ref: string | null;
-  phone: string | null; phone_last4: string | null; payout_reference: string | null; provider_id: string | null;
+  phone: string | null; phone_last4: string | null; first_approved_by: string | null; payout_reference: string | null; provider_id: string | null;
 }
 
 const toWithdrawal = (r: Row): Withdrawal => ({
   id: r.id, playerId: r.player_id, requestId: r.request_id, currency: r.currency, amount: BigInt(r.amount), status: r.status,
   createdAt: r.created_at, closedAt: r.closed_at, closedBy: r.closed_by, closeReason: r.close_reason, payoutRef: r.payout_ref,
-  phone: r.phone, phoneLast4: r.phone_last4, payoutReference: r.payout_reference, providerId: r.provider_id,
+  phone: r.phone, phoneLast4: r.phone_last4, firstApprovedBy: r.first_approved_by, payoutReference: r.payout_reference, providerId: r.provider_id,
 });
 
 const player = (playerId: PlayerId, kind: 'CASH' | 'PENDING_WITHDRAWAL', currency: Currency) =>
@@ -118,14 +120,28 @@ export class Withdrawals {
   /**
    * Finance approves a Mobile Money payout: REQUESTED -> PROCESSING with a reference saved before
    * PaymentAgent is called. A repeat returns the same reference, with started=false.
+   * Above secondApprovalOver, the first call only records the approval (awaitingSecond); a different staff
+   * member's call then starts it. The same person approving twice is refused.
    */
-  startPayout(id: string, staffId: string): Promise<{ withdrawal: Withdrawal; started: boolean }> {
+  startPayout(
+    id: string, staffId: string, secondApprovalOver: Minor | null = null,
+  ): Promise<{ withdrawal: Withdrawal; started: boolean; awaitingSecond?: boolean }> {
     return this.wallet.inTx(async (c) => {
       const cur = (await c.query<Row>('SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE', [id])).rows[0];
       if (!cur) throw new AppError('not_found', 404, 'Withdrawal not found');
       if (cur.status === 'PROCESSING') return { withdrawal: toWithdrawal(cur), started: false };
       if (cur.status !== 'REQUESTED') throw new AppError('withdrawal_closed', 409, `Withdrawal is already ${cur.status.toLowerCase()}`);
       if (!cur.phone) throw new AppError('no_mobile_money', 409, 'This withdrawal has no Mobile Money number');
+      const approver = `staff:${staffId}`;
+      if (secondApprovalOver !== null && BigInt(cur.amount) > secondApprovalOver) {
+        if (!cur.first_approved_by) {
+          const first = await c.query<Row>('UPDATE withdrawals SET first_approved_by = $2 WHERE id = $1 RETURNING *', [id, approver]);
+          return { withdrawal: toWithdrawal(first.rows[0]!), started: false, awaitingSecond: true };
+        }
+        if (cur.first_approved_by === approver) {
+          throw new AppError('second_approver_required', 409, 'A different finance user must give the second approval');
+        }
+      }
       const ref = cur.payout_reference ?? `WD-${id.replace(/-/g, '').slice(0, 16)}`;
       const upd = await c.query<Row>(
         "UPDATE withdrawals SET status = 'PROCESSING', payout_reference = $2, closed_by = $3 WHERE id = $1 RETURNING *",
@@ -141,7 +157,10 @@ export class Withdrawals {
    */
   async stopPayout(id: string): Promise<void> {
     await this.wallet.inTx((c) =>
-      c.query("UPDATE withdrawals SET status = 'REQUESTED', closed_by = NULL WHERE id = $1 AND status = 'PROCESSING' AND provider_id IS NULL", [id]),
+      c.query(
+        "UPDATE withdrawals SET status = 'REQUESTED', closed_by = NULL, first_approved_by = NULL WHERE id = $1 AND status = 'PROCESSING' AND provider_id IS NULL",
+        [id],
+      ),
     );
   }
 

@@ -11,7 +11,7 @@ const SECRET = `whsec_${randomBytes(32).toString('base64url')}`;
 const API_KEY = `pa_test_${randomBytes(9).toString('base64url')}_${randomBytes(32).toString('base64url')}`;
 const sha = (t: string) => createHash('sha256').update(t).digest('hex');
 const tok = (n: string) => `${n}-${randomBytes(24).toString('hex')}`;
-const TOKENS = { compliance: tok('comp'), finance: tok('fin') };
+const TOKENS = { compliance: tok('comp'), finance: tok('fin'), finance2: tok('fin2') };
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
 
 type Kind = 'collection' | 'payout';
@@ -87,6 +87,7 @@ beforeAll(async () => {
     staffTokens: [
       { tokenSha256: sha(TOKENS.compliance), staffId: 'comp-1', roles: ['compliance'] },
       { tokenSha256: sha(TOKENS.finance), staffId: 'fin-1', roles: ['finance'] },
+      { tokenSha256: sha(TOKENS.finance2), staffId: 'fin-2', roles: ['finance'] },
     ],
   });
   db = createPool(TEST_DATABASE_URL, gw.schemas.identity);
@@ -330,9 +331,10 @@ describe('Mobile Money deposit safety', () => {
 });
 
 describe('Mobile Money payouts', () => {
-  const funded = async (amount: string) => {
+  // Funded from `phone`, which proves that number for payouts.
+  const funded = async (amount: string, phone: string) => {
     const p = await player();
-    const d = await deposit(p.access, amount);
+    const d = await deposit(p.access, amount, randomUUID(), phone);
     const ref = await refOf(d.json<{ depositId: string }>().depositId);
     await webhook('collection.updated', fake.set('collection', ref, 'paid'));
     return p;
@@ -342,7 +344,7 @@ describe('Mobile Money payouts', () => {
   const send = (id: string) => ops.app.inject({ method: 'POST', url: `/v1/finance/withdrawals/${id}/send`, headers: bearer(TOKENS.finance) });
 
   it('finance sends it; it is paid only when PaymentAgent says so', async () => {
-    const p = await funded('50000');
+    const p = await funded('50000', '0700000001');
     expect((await withdraw(p.access, '30000')).json()).toMatchObject({ title: 'invalid_phone' });
     const w = await withdraw(p.access, '30000', '+256 700 000 001');
     expect(w.statusCode).toBe(201);
@@ -364,15 +366,48 @@ describe('Mobile Money payouts', () => {
     expect(list.withdrawals[0]!.status).toBe('PAID');
   });
 
+  it('pays out only to a number the player has paid in from', async () => {
+    const p = await funded('20000', '0772000006');
+    const other = await withdraw(p.access, '5000', '0772000007');
+    expect(other.statusCode).toBe(403);
+    expect(other.json()).toMatchObject({ title: 'payout_number_not_verified' });
+    // Another player's proven number does not count.
+    const q = await funded('20000', '0772000008');
+    expect((await withdraw(q.access, '5000', '0772000006')).statusCode).toBe(403);
+    // A deposit that never got paid does not prove the number.
+    await deposit(p.access, '2000', randomUUID(), '0772000009');
+    expect((await withdraw(p.access, '5000', '0772000009')).statusCode).toBe(403);
+    expect((await withdraw(p.access, '5000', '+256 772 000 006')).statusCode).toBe(201);
+  });
+
+  it('a payout over 1,000,000 UGX needs two different finance users', async () => {
+    const p = await funded('1500000', '0772000010');
+    const id = (await withdraw(p.access, '1200000', '0772000010')).json<{ withdrawalId: string }>().withdrawalId;
+    const posts = fake.posts.length;
+    const first = await send(id);
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ status: 'REQUESTED', firstApprovedBy: 'staff:fin-1', awaitingSecondApproval: true });
+    const same = await send(id);
+    expect(same.statusCode).toBe(409);
+    expect(same.json()).toMatchObject({ title: 'second_approver_required' });
+    expect(fake.posts.length).toBe(posts);
+    const second = await ops.app.inject({ method: 'POST', url: `/v1/finance/withdrawals/${id}/send`, headers: bearer(TOKENS.finance2) });
+    expect(second.json()).toMatchObject({ status: 'PROCESSING', awaitingSecondApproval: false });
+    expect(fake.posts.at(-1)!).toMatchObject({ kind: 'payout', body: { amount: 1200000 } });
+    // At or under the limit one approval is enough.
+    const small = (await withdraw(p.access, '300000', '0772000010')).json<{ withdrawalId: string }>().withdrawalId;
+    expect((await send(small)).json()).toMatchObject({ status: 'PROCESSING' });
+  });
+
   it('a failed payout returns the money; a refused one goes back to finance', async () => {
-    const p = await funded('20000');
+    const p = await funded('20000', '0752000002');
     const w = await withdraw(p.access, '8000', '0752000002');
     const id = w.json<{ withdrawalId: string }>().withdrawalId;
     fake.next = (kind, body) => [502, { ok: false, [kind]: fake.create(kind, body, 'failed', 'invalid_recipient') }];
     expect((await send(id)).json()).toMatchObject({ status: 'REJECTED', reason: 'Mobile Money payout failed (invalid_recipient)' });
     expect(await cash(p.access)).toMatchObject({ CASH: '20000', PENDING_WITHDRAWAL: '0' });
 
-    const w2 = await withdraw(p.access, '8000', '0752000003');
+    const w2 = await withdraw(p.access, '8000', '0752000002');
     const id2 = w2.json<{ withdrawalId: string }>().withdrawalId;
     fake.next = () => [403, { error: { code: 'payouts_not_allowed', message: 'off' } }];
     const refused = await send(id2);
@@ -383,7 +418,7 @@ describe('Mobile Money payouts', () => {
   });
 
   it('a failed re-check keeps it PROCESSING: nobody can cancel or reject it, and a later paid closes it once', async () => {
-    const p = await funded('40000');
+    const p = await funded('40000', '0772000004');
     const id = (await withdraw(p.access, '10000', '0772000004')).json<{ withdrawalId: string }>().withdrawalId;
     const reference = (await send(id)).json<{ mobileMoney: { reference: string } }>().mobileMoney.reference;
     for (const [status, body] of [[404, { error: { code: 'not_found' } }], [401, { error: { code: 'unauthorized' } }]] as const) {
@@ -404,7 +439,7 @@ describe('Mobile Money payouts', () => {
   });
 
   it('a refused re-send stays PROCESSING, and a paid result for another amount does not close it', async () => {
-    const p = await funded('40000');
+    const p = await funded('40000', '0772000005');
     const id = (await withdraw(p.access, '12000', '0772000005')).json<{ withdrawalId: string }>().withdrawalId;
     fake.next = () => [503, { error: { code: 'unavailable' } }];
     expect((await send(id)).json()).toMatchObject({ status: 'PROCESSING' });

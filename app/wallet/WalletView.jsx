@@ -151,7 +151,7 @@ export default function WalletView() {
         {demo ? <p className="small">Demo mode: a withdrawal removes demo money from your wallet. Nothing is paid out.</p> : null}
         {mm ? (
           <label className="field">
-            <span>Mobile Money number to pay</span>
+            <span>Mobile Money number to pay (one you have added money from)</span>
             <input inputMode="tel" autoComplete="tel" placeholder="07XX XXX XXX" value={outPhone} onChange={(e) => setOutPhone(e.target.value.replace(/[^\d\s+]/g, ''))} />
           </label>
         ) : null}

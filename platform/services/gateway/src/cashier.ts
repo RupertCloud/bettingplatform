@@ -103,6 +103,9 @@ export const playerCashierRoutes = (
       if (body.amount < MIN_MM_PAYOUT || body.amount > MAX_MM_PAYOUT) {
         throw new AppError('invalid_amount', 400, 'Mobile Money withdrawals are 500 to 5,000,000 UGX');
       }
+      if (!(await deps.mobileMoney.isProvenNumber(playerId, phone))) {
+        throw new AppError('payout_number_not_verified', 403, 'Withdrawals go only to a Mobile Money number you have deposited from');
+      }
     }
     const { withdrawal, replayed } = await deps.withdrawals.request(playerId, status.currency, body.amount, body.requestId, phone);
     const at = deps.now();
@@ -177,6 +180,8 @@ export const financeCashierRoutes = (
   const staffView = (w: Withdrawal) => ({
     ...withdrawalView(w), playerId: w.playerId, closedBy: w.closedBy, payoutRef: w.payoutRef,
     mobileMoney: w.phoneLast4 ? { phone: `•••${w.phoneLast4}`, reference: w.payoutReference } : null,
+    firstApprovedBy: w.firstApprovedBy,
+    awaitingSecondApproval: w.status === 'REQUESTED' && w.firstApprovedBy !== null,
   });
 
   app.get('/v1/finance/withdrawals', async (req) => {
